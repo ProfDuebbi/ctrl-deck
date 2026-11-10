@@ -2134,6 +2134,12 @@ button.chip:hover { background: color-mix(in srgb, var(--pf, var(--blue)) 24%, t
 tr.hh-import-aus td { color: var(--text-faint); }
 tr.hh-import-aus .buch-betrag { opacity: 0.55; }
 .hh-import .modal-actions { margin-top: 12px; }
+.hh-import-datum { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-dim); }
+.hh-import-monate { flex-wrap: wrap; }
+.hh-import-folge { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; cursor: pointer; }
+.hh-import-nurbuch { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+.hh-import-nurbuch h4 { margin: 0 0 4px; font-size: 14px; }
+tr.hh-import-weg td { color: var(--text-faint); text-decoration: line-through; }
 
 /* Konto/Kategorie: freies Feld mit Vorschlagsliste statt Auswahl */
 .entry-form .hh-waehler { width: 150px; min-width: 120px; }

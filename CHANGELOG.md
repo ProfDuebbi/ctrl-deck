@@ -8,6 +8,30 @@ Diese Datei ist die einzige Quelle: Das Programm liest sie beim Aufruf von
 und darunter Punkte mit `-`. Wer eine Zeile ergänzt, ändert damit zugleich das,
 was in der Oberfläche steht.
 
+## Unveröffentlicht
+
+### Neu
+- **Kontoauszug-Import für einen Zeitraum.** Nach dem Einlesen lässt sich
+  wählen, welcher Teil der Datei zählt: frei per **von/bis** oder mit einem
+  Klick auf einen Monat. Die übrigen Zeilen helfen trotzdem beim Abgleich.
+- **Monatswechsel.** Zahlungen, die die Bank am 24.–31. bucht, die aber zum
+  1. des nächsten Monats gehören (Einnahme oder Fixkost zum 1., oder ein
+  Empfänger, der sonst immer am Monatsanfang steht), werden zum 1. des
+  Folgemonats vorgeschlagen. Der Buchungstag der Bank bleibt gespeichert.
+  Handbuchungen am 1. finden ihre Bankzeile auch dann, wenn die bis zu zehn
+  Tage vorher abging. Wer den November wählt, sieht das Geld vom 30.10. mit.
+- **Nur im Haushaltsbuch.** Mit gewähltem Konto zeigt der Import, welche
+  Buchungen im Zeitraum auf dem Auszug fehlen, etwa Doppeleinträge oder
+  Tippfehler. Gelöscht wird davon nur, was man ausdrücklich anhakt.
+- **Revolut-Export** wird gelesen: Abschlussdatum statt Startdatum, Gebühr
+  eingerechnet. Vorgemerkte, abgelehnte und rückgängig gemachte Umsätze
+  zählen nicht mit, das gilt auch für die „Info“-Spalte der Sparkasse.
+
+### Behoben
+- Ein zweiter Import derselben Umsätze aus einer **anders aufgebauten
+  Datei** legte sie doppelt an. Jetzt erkennt der Import sie an Buchungstag,
+  Betrag und Richtung wieder.
+
 ## 0.4.1 — 30.10.2026
 
 ### Neu

@@ -28,6 +28,11 @@ export interface Auszug {
   zeilen: AuszugZeile[];
   /** Zeilen unterhalb der Kopfzeile ohne gueltiges Datum oder ohne Betrag. */
   uebersprungen: number;
+  /** Vorgemerkte, abgelehnte oder rueckgaengig gemachte Umsaetze — noch nicht oder nie gebucht. */
+  nichtGebucht: number;
+  /** Erster und letzter Buchungstag in der Datei. */
+  von: string;
+  bis: string;
 }
 
 /** Kleinbuchstaben, Umlaute ausgeschrieben, nur Buchstaben — fuer Spaltennamen. */
@@ -80,7 +85,11 @@ function trennzeichen(text: string): string {
 
 // Spaltennamen in Vorrang-Reihenfolge, gefaltet. Der erste Treffer gewinnt —
 // deshalb steht "buchungstag" vor "valuta"/"wertstellung", die nie gemeint sind.
-const DATUM = ["buchungstag", "buchungsdatum", "datum", "date", "bookingdate"];
+// Revolut hat zwei Daten: Beginn und Abschluss. Gebucht ist erst der Abschluss.
+const DATUM = [
+  "buchungstag", "buchungsdatum", "completeddate", "datumdesabschlusses", "abschlussdatum",
+  "datum", "date", "bookingdate", "starteddate", "startdatum",
+];
 const BETRAG = ["betrag", "betrageur", "betragineur", "umsatz", "umsatzineur", "amount", "brutto"];
 const SOLL = ["soll", "sollineur", "lastschrift", "ausgang", "belastung"];
 const HABEN = ["haben", "habenineur", "gutschrift", "eingang"];
@@ -89,6 +98,12 @@ const EMPFAENGER = [
   "auftraggeberempfaenger", "auftraggeberbeguenstigter", "empfaenger", "beguenstigter",
   "zahlungsempfaenger", "auftraggeber", "name", "payee", "gegenkontoname",
 ];
+// Revolut fuehrt die Gebuehr getrennt vom Betrag.
+const GEBUEHR = ["fee", "gebuehr", "gebuehren"];
+// Status-Spalte (Revolut "State", Sparkasse "Info"). Nur diese Werte heissen:
+// nicht oder noch nicht gebucht. Alles andere gilt als gebucht.
+const STATUS = ["state", "status", "info"];
+const NICHT_GEBUCHT = ["vorgemerkt", "pending", "ausstehend", "reverted", "rueckgaengig", "declined", "abgelehnt", "failed", "fehlgeschlagen", "storniert"];
 const ZWECK = ["verwendungszweck", "buchungstext", "beschreibung", "description", "betreff", "text", "vorgang"];
 
 function finde(kopf: string[], namen: string[], schonVergeben: Set<number>): number {
@@ -109,7 +124,7 @@ function finde(kopf: string[], namen: string[], schonVergeben: Set<number>): num
 function datum(s: string): string | null {
   let m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
   if (m) return gueltig(+m[1], +m[2], +m[3]);
-  m = /^(\d{1,2})[./](\d{1,2})[./](\d{2,4})$/.exec(s);
+  m = /^(\d{1,2})[./](\d{1,2})[./](\d{2,4})(?:[ ,T].*)?$/.exec(s);
   if (!m) return null;
   const jahr = m[3].length === 2 ? 2000 + +m[3] : +m[3];
   return gueltig(jahr, +m[2], +m[1]);
@@ -188,17 +203,27 @@ export function leseAuszug(text: string): Auszug {
   const iHaben = iBetrag < 0 ? nimm(HABEN) : -1;
   const iEmpf = nimm(EMPFAENGER);
   const iZweck = nimm(ZWECK);
+  const iGebuehr = iBetrag >= 0 ? nimm(GEBUEHR) : -1;
+  const iStatus = nimm(STATUS);
 
   const out: AuszugZeile[] = [];
   const gesehen = new Map<string, number>();
   let uebersprungen = 0;
+  let nichtGebucht = 0;
 
   for (const z of zeilen.slice(kopfIdx + 1)) {
     if (z.every((f) => !f)) continue;
+    if (iStatus >= 0) {
+      const st = falte(z[iStatus] ?? "");
+      if (NICHT_GEBUCHT.some((w) => st.includes(w))) { nichtGebucht++; continue; }
+    }
     const d = datum(z[iDatum] ?? "");
     let wert: number;
-    if (iBetrag >= 0) wert = betrag(z[iBetrag] ?? "");
-    else {
+    if (iBetrag >= 0) {
+      wert = betrag(z[iBetrag] ?? "");
+      const gebuehr = iGebuehr >= 0 ? Math.abs(betrag(z[iGebuehr] ?? "") || 0) : 0;
+      wert -= gebuehr;
+    } else {
       // Getrennte Spalten: Soll ist ausgehend, egal ob die Bank es mit Minus schreibt.
       const soll = Math.abs(betrag(z[iSoll] ?? "") || 0);
       const haben = Math.abs(betrag(z[iHaben] ?? "") || 0);
@@ -230,6 +255,7 @@ export function leseAuszug(text: string): Auszug {
 
   if (out.length === 0)
     throw new Error("Die Kopfzeile wurde erkannt, aber darunter stehen keine lesbaren Umsätze.");
+  const tage = out.map((z) => z.datum).sort();
 
   return {
     trennzeichen: trenner === "\t" ? "Tab" : trenner,
@@ -241,5 +267,8 @@ export function leseAuszug(text: string): Auszug {
     },
     zeilen: out,
     uebersprungen,
+    nichtGebucht,
+    von: tage[0],
+    bis: tage[tage.length - 1],
   };
 }

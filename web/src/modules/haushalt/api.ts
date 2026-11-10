@@ -163,13 +163,34 @@ export interface ImportZeile {
   status: ImportStatus;
   /** Bei „erfasst": die von Hand angelegte Buchung, die vermutlich dieselbe ist. */
   treffer: { id: number; datum: string; empfaenger: string | null } | null;
+  /** Haushaltsdatum, wenn die Zahlung zum Folgemonat gehört (Bank bucht am 28.–31.). */
+  buchen_am: string | null;
+  /** Warum sie in den Folgemonat gehört — für die Anzeige. */
+  grund: string | null;
+}
+
+/** Handbuchung im gewählten Zeitraum, zu der der Auszug nichts kennt. */
+export interface NurImBuch {
+  id: number;
+  datum: string;
+  art: "eingang" | "ausgang";
+  betrag: number;
+  empfaenger: string | null;
+  konto: string | null;
+  /** Liegt sie am Rand der Datei? Dann steht das Gegenstück womöglich nur außerhalb. */
+  rand: "anfang" | "ende" | null;
 }
 
 export interface ImportVorschau {
   trennzeichen: string;
   spalten: { datum: string; betrag: string; empfaenger: string | null; zweck: string | null };
   uebersprungen: number;
+  nichtGebucht: number;
+  datei: { von: string; bis: string; zeilen: number };
+  von: string;
+  bis: string;
   zeilen: ImportZeile[];
+  nurImBuch: NurImBuch[];
 }
 
 /** Eine einzelne Leihe. Die Summe eines Aussenstands ist die Summe seiner Posten. */
@@ -208,14 +229,15 @@ export const hh = {
   setUebertragAb: (ab: string | null) =>
     api(`${base}/uebertrag`, { method: "PUT", body: JSON.stringify({ ab }) }),
 
-  importVorschau: (text: string) =>
-    api<ImportVorschau>(`${base}/import/vorschau`, { method: "POST", body: JSON.stringify({ text }) }),
+  importVorschau: (b: { text: string; von?: string; bis?: string; konto?: string }) =>
+    api<ImportVorschau>(`${base}/import/vorschau`, { method: "POST", body: JSON.stringify(b) }),
   importieren: (b: {
     konto: string | null;
-    zeilen: Omit<ImportZeile, "status" | "treffer">[];
-    zuordnen: { buchung_id: number; ref: string }[];
+    zeilen: Omit<ImportZeile, "status" | "treffer" | "grund">[];
+    zuordnen: { buchung_id: number; ref: string; bank_datum: string }[];
+    loeschen: number[];
   }) =>
-    api<{ angelegt: number; doppelt: number; zugeordnet: number }>(
+    api<{ angelegt: number; doppelt: number; zugeordnet: number; geloescht: number; verschoben: number }>(
       `${base}/import`, { method: "POST", body: JSON.stringify(b) }
     ),
 

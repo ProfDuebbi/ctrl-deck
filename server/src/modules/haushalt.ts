@@ -121,6 +121,11 @@ async function einrichten(): Promise<void> {
   );
   if (!buchSpalten.has("import_ref")) await db.exec("ALTER TABLE buchungen ADD COLUMN import_ref TEXT");
   await db.exec("CREATE INDEX IF NOT EXISTS idx_buchungen_import ON buchungen (import_ref)");
+  // Der Tag, an dem die Bank gebucht hat. Weicht vom Haushaltsdatum ab, wenn
+  // eine Zahlung fuer den 1. schon am 28.-31. des Vormonats abgeht. Daran
+  // erkennt ein spaeterer Import die Zeile wieder, auch aus einer anders
+  // aufgebauten Datei desselben Kontos.
+  if (!buchSpalten.has("bank_datum")) await db.exec("ALTER TABLE buchungen ADD COLUMN bank_datum TEXT");
 
   // Vertragsfelder kamen nachtraeglich dazu — bestehende DBs nachziehen.
   const spalten = new Set(
@@ -977,16 +982,75 @@ router.put("/uebertrag", async (req, res) => {
 type ImportZeile = {
   ref: string; datum: string; art: "eingang" | "ausgang"; betrag: number;
   empfaenger: string | null; notiz: string | null; kategorie?: string | null;
+  /** Haushaltsdatum, wenn es vom Buchungstag der Bank abweicht (Monatswechsel). */
+  buchen_am?: string | null;
 };
 
+const TAG_MS = 86_400_000;
 /** Abstand zweier YYYY-MM-DD in ganzen Tagen. */
 const tageZwischen = (a: string, b: string) =>
-  Math.abs(Math.round((alsDate(a).getTime() - alsDate(b).getTime()) / 86_400_000));
+  Math.abs(Math.round((alsDate(a).getTime() - alsDate(b).getTime()) / TAG_MS));
+const plusTage = (iso: string, n: number) => {
+  const d = alsDate(iso);
+  d.setDate(d.getDate() + n);
+  return isoLokal(d);
+};
+/** Der Erste des Folgemonats. */
+const ersterDanach = (iso: string) => {
+  const d = alsDate(iso);
+  return isoLokal(new Date(d.getFullYear(), d.getMonth() + 1, 1));
+};
+
+// Monatswechsel: Was im Haushaltsbuch am 1. steht, bucht die Bank oft schon
+// ein paar Tage vorher (Buergergeld zum Monatsende, Lastschriften vor dem
+// Wochenende). Ab diesem Tag im Monat gilt eine Zahlung als „frueh dran".
+const FRUEH_AB_TAG = 24;
+// Normaler Abstand zwischen Handbuchung und Bank — und der erweiterte, wenn
+// die Handbuchung am 1.-3. steht und die Bank im Vormonat gebucht hat.
+const NAH_TAGE = 5;
+const WECHSEL_TAGE = 10;
+
+const tagImMonat = (iso: string) => Number(iso.slice(8, 10));
+const falteName = (s: string | null | undefined) =>
+  (s ?? "").toLowerCase()
+    .replace(/ä/g, "ae").replace(/ö/g, "oe").replace(/ü/g, "ue").replace(/ß/g, "ss")
+    .replace(/[^a-z0-9]/g, "");
+
+/** Passt eine Handbuchung (Datum `hand`) zeitlich zu einer Bankzeile (Datum `bank`)? Liefert den Abstand oder null. */
+function abstand(hand: string, bank: string): number | null {
+  const t = tageZwischen(hand, bank);
+  if (t <= NAH_TAGE) return t;
+  // Ueber den Monatswechsel: Bank frueh im alten Monat, Hand am Anfang des neuen.
+  if (t <= WECHSEL_TAGE && hand > bank && hand.slice(0, 7) !== bank.slice(0, 7) && tagImMonat(hand) <= 3) return t;
+  return null;
+}
+
+type Vorhanden = {
+  id: number; datum: string; art: string; betrag: number; empfaenger: string | null;
+  kategorie: string | null; konto: string | null; import_ref: string | null; bank_datum: string | null;
+};
+type Bankzeile = { empfaenger: string | null; notiz: string | null; art: string; betrag: number; datum: string };
+
+/** Steht `name` (mind. drei Zeichen) im Empfaenger oder Verwendungszweck? */
+function nameIn(name: string, z: Bankzeile): boolean {
+  const n = falteName(name);
+  return n.length >= 3 && (falteName(z.empfaenger).includes(n) || falteName(z.notiz).includes(n));
+}
 
 /**
- * Liest den Auszug und sortiert jede Zeile ein: schon importiert, vermutlich
- * schon von Hand erfasst (gleiche Richtung, gleicher Betrag, hoechstens fuenf
- * Tage auseinander) oder neu. Schreibt nichts.
+ * Liest den Auszug und sortiert jede Zeile ein. Schreibt nichts.
+ *
+ * - `importiert`: schon uebernommen — am Fingerabdruck erkannt oder, wenn die
+ *   Datei anders aussieht als beim letzten Mal, an Buchungstag + Betrag.
+ * - `erfasst`: vermutlich schon von Hand eingetragen (gleiche Richtung, gleicher
+ *   Betrag, nahe beieinander — ueber den Monatswechsel bis zehn Tage).
+ * - `neu`: fehlt im Haushaltsbuch. Gehoert sie erkennbar zum Folgemonat, steht
+ *   in `buchen_am` der 1. des Folgemonats und in `grund` warum.
+ *
+ * Mit `von`/`bis` zaehlt nur dieser Ausschnitt; der Rest der Datei hilft
+ * trotzdem beim Abgleich (die Zahlung vom 30.10. fuer den 01.11.).
+ * `nurImBuch` sind Handbuchungen im Ausschnitt, die im Auszug fehlen — sie
+ * sind entweder doppelt, falsch oder liefen ueber ein anderes Konto.
  */
 router.post("/import/vorschau", async (req, res) => {
   const text = String(req.body?.text ?? "");
@@ -995,15 +1059,17 @@ router.post("/import/vorschau", async (req, res) => {
   try { auszug = leseAuszug(text); }
   catch (e) { return res.status(400).json({ error: (e as Error).message }); }
 
-  const daten = auszug.zeilen.map((z) => z.datum).sort();
-  const von = isoLokal(new Date(alsDate(daten[0]).getTime() - 6 * 86_400_000));
-  const bis = isoLokal(new Date(alsDate(daten[daten.length - 1]).getTime() + 6 * 86_400_000));
-  const vorhanden = await db.alle<{
-    id: number; datum: string; art: string; betrag: number; empfaenger: string | null;
-    kategorie: string | null; import_ref: string | null;
-  }>(
-    "SELECT id, datum, art, betrag, empfaenger, kategorie, import_ref FROM buchungen WHERE datum BETWEEN ? AND ?",
-    von, bis
+  const isoOk = (v: unknown) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
+  let von = isoOk(req.body?.von) ? String(req.body.von) : auszug.von;
+  let bis = isoOk(req.body?.bis) ? String(req.body.bis) : auszug.bis;
+  if (von > bis) [von, bis] = [bis, von];
+  const konto = req.body?.konto ? String(req.body.konto).trim() : "";
+
+  const vorhanden = await db.alle<Vorhanden>(
+    `SELECT id, datum, art, betrag, empfaenger, kategorie, konto, import_ref, bank_datum
+       FROM buchungen WHERE datum BETWEEN ? AND ?`,
+    plusTage(auszug.von < von ? auszug.von : von, -(WECHSEL_TAGE + 1)),
+    plusTage(auszug.bis > bis ? auszug.bis : bis, WECHSEL_TAGE + 1)
   );
   const refs = new Set(
     (await db.alle<{ r: string }>("SELECT import_ref r FROM buchungen WHERE import_ref IS NOT NULL")).map((x) => x.r)
@@ -1016,31 +1082,108 @@ router.post("/import/vorschau", async (req, res) => {
   );
   const katJe = new Map(katRows.map((r) => [r.e, r.k]));
 
+  // Was gehoert zum 1.? Einnahmen und Fixkosten mit Zahltag 1.-3., dazu
+  // Empfaenger, die er bisher fast immer am Monatsanfang gebucht hat.
+  const einnahmen = await db.alle<{ name: string; betrag: number; tag: number }>(
+    "SELECT name, betrag, tag FROM einnahmen WHERE aktiv = 1"
+  );
+  const fixkosten = await db.alle<{ name: string; betrag: number; faellig: string | null }>(
+    "SELECT name, betrag, faellig FROM fixkosten WHERE aktiv = 1"
+  );
+  const monatsanfang = await db.alle<{ e: string; art: string; anfang: number; n: number }>(
+    `SELECT LOWER(empfaenger) e, art,
+            SUM(CASE WHEN CAST(substr(datum, 9, 2) AS INTEGER) <= 3 THEN 1 ELSE 0 END) anfang, COUNT(*) n
+       FROM buchungen WHERE empfaenger IS NOT NULL AND import_ref IS NULL GROUP BY LOWER(empfaenger), art`
+  );
+  function gehoertZumFolgemonat(z: Bankzeile): string | null {
+    if (tagImMonat(z.datum) < FRUEH_AB_TAG) return null;
+    if (z.art === "eingang") {
+      const e = einnahmen.find((e) => e.tag <= 3 && nameIn(e.name, z) && Math.abs(e.betrag - z.betrag) <= e.betrag * 0.1);
+      if (e) return `Einnahme „${e.name}“ kommt zum ${e.tag}.`;
+    } else {
+      const f = fixkosten.find((f) => {
+        const tag = Number.parseInt(f.faellig ?? "", 10);
+        return tag >= 1 && tag <= 3 && Math.abs(f.betrag - z.betrag) < 0.005 && nameIn(f.name, z);
+      });
+      if (f) return `Fixkosten „${f.name}“ fällig zum ${Number.parseInt(f.faellig ?? "", 10)}.`;
+    }
+    const h = z.empfaenger
+      ? monatsanfang.find((m) => m.e === z.empfaenger!.toLowerCase() && m.art === z.art)
+      : undefined;
+    if (h && h.n >= 2 && h.anfang / h.n >= 0.75) return `„${z.empfaenger}“ steht bei dir sonst am Monatsanfang`;
+    return null;
+  }
+
+  // Erst die schon importierten Zeilen erkennen, dann die Handbuchungen —
+  // jede vorhandene Buchung zaehlt hoechstens fuer eine Auszugszeile.
   const vergeben = new Set<number>();
-  const zeilen = auszug.zeilen.map((z) => {
-    if (refs.has(z.ref)) return { ...z, status: "importiert" as const, kategorie: null, treffer: null };
-    // Der zeitlich naechste passende Eintrag, jeder hoechstens einmal.
-    let treffer: (typeof vorhanden)[number] | null = null;
+  for (const v of vorhanden) if (v.import_ref && refs.has(v.import_ref) && auszug.zeilen.some((z) => z.ref === v.import_ref)) vergeben.add(v.id);
+  const bankTag = (v: Vorhanden) => v.bank_datum ?? v.datum;
+  const wieder = auszug.zeilen.map((z) => {
+    if (refs.has(z.ref)) return true;
+    // Andere Datei, gleiche Zahlung: gleicher Buchungstag, Betrag, Richtung.
+    const v = vorhanden.find((v) =>
+      v.import_ref && !vergeben.has(v.id) && v.art === z.art &&
+      Math.abs(v.betrag - z.betrag) < 0.005 && bankTag(v) === z.datum
+    );
+    if (v) vergeben.add(v.id);
+    return !!v;
+  });
+
+  const alle = auszug.zeilen.map((z, i) => {
+    if (wieder[i]) return { ...z, status: "importiert" as const, kategorie: null, treffer: null, buchen_am: null, grund: null };
+    let treffer: Vorhanden | null = null;
+    let bester = Infinity;
     for (const v of vorhanden) {
       if (v.import_ref || vergeben.has(v.id) || v.art !== z.art || Math.abs(v.betrag - z.betrag) > 0.004) continue;
-      const t = tageZwischen(v.datum, z.datum);
-      if (t > 5) continue;
-      if (!treffer || t < tageZwischen(treffer.datum, z.datum)) treffer = v;
+      const t = abstand(v.datum, z.datum);
+      if (t == null) continue;
+      // Gleich weit weg: die mit passendem Empfaenger gewinnt.
+      const wert = t - (v.empfaenger && nameIn(v.empfaenger, z) ? 0.5 : 0);
+      if (wert < bester) { bester = wert; treffer = v; }
     }
     if (treffer) vergeben.add(treffer.id);
+    const grund = treffer ? null : gehoertZumFolgemonat(z);
     return {
       ...z,
       status: treffer ? ("erfasst" as const) : ("neu" as const),
       kategorie: treffer?.kategorie ?? (z.empfaenger ? katJe.get(z.empfaenger.toLowerCase()) ?? null : null),
       treffer: treffer ? { id: treffer.id, datum: treffer.datum, empfaenger: treffer.empfaenger } : null,
+      buchen_am: grund ? ersterDanach(z.datum) : null,
+      grund,
     };
   });
+
+  // Im Ausschnitt ist, was die Bank in [von, bis] gebucht hat — und was ins
+  // Haushaltsbuch dieses Zeitraums gehoert, obwohl die Bank es frueher gebucht
+  // hat (Buergergeld vom 30.10. fuer November).
+  const drin = (d: string | null | undefined) => !!d && d >= von && d <= bis;
+  const zeilen = alle.filter((z) => drin(z.datum) || drin(z.buchen_am) || drin(z.treffer?.datum));
+
+  // Handbuchungen im Ausschnitt ohne Gegenstueck im Auszug. Bargeld & Co.
+  // stehen nie auf dem Kontoauszug — deshalb nur das gewaehlte Konto (und
+  // Buchungen ohne Konto). Ohne gewaehltes Konto wird diese Liste nicht gebildet.
+  const kontoKlein = konto.toLowerCase();
+  const nurImBuch = !konto ? [] : vorhanden
+    .filter((v) => !v.import_ref && !vergeben.has(v.id) && v.datum >= von && v.datum <= bis &&
+      (!v.konto || v.konto.toLowerCase() === kontoKlein))
+    .sort((a, b) => a.datum.localeCompare(b.datum) || a.id - b.id)
+    .map((v) => ({
+      id: v.id, datum: v.datum, art: v.art, betrag: v.betrag, empfaenger: v.empfaenger, konto: v.konto,
+      // Am Rand der Datei kann das Gegenstueck einfach ausserhalb liegen.
+      rand: v.datum <= plusTage(auszug.von, WECHSEL_TAGE) ? ("anfang" as const)
+        : v.datum >= plusTage(auszug.bis, -NAH_TAGE) ? ("ende" as const) : null,
+    }));
 
   res.json({
     trennzeichen: auszug.trennzeichen,
     spalten: auszug.spalten,
     uebersprungen: auszug.uebersprungen,
+    nichtGebucht: auszug.nichtGebucht,
+    datei: { von: auszug.von, bis: auszug.bis, zeilen: auszug.zeilen.length },
+    von, bis,
     zeilen,
+    nurImBuch,
   });
 });
 
@@ -1048,35 +1191,50 @@ router.post("/import/vorschau", async (req, res) => {
  * Uebernimmt die gewaehlten Zeilen. `zuordnen` markiert von Hand erfasste
  * Buchungen mit dem Fingerabdruck ihrer Auszugszeile — dann gelten sie beim
  * naechsten Import desselben Zeitraums als erledigt statt erneut als Treffer.
+ * `loeschen` entfernt Handbuchungen, die er in der Vorschau ausdruecklich als
+ * falsch markiert hat — nur solche ohne Auszugsbezug.
  */
 router.post("/import", async (req, res) => {
   const b = req.body ?? {};
   const konto = b.konto ? String(b.konto) : null;
   const zeilen: ImportZeile[] = Array.isArray(b.zeilen) ? b.zeilen : [];
-  const zuordnen: { buchung_id: number; ref: string }[] = Array.isArray(b.zuordnen) ? b.zuordnen : [];
+  const zuordnen: { buchung_id: number; ref: string; bank_datum?: string }[] =
+    Array.isArray(b.zuordnen) ? b.zuordnen : [];
+  const loeschen: number[] = Array.isArray(b.loeschen)
+    ? b.loeschen.map(Number).filter((n: number) => Number.isInteger(n))
+    : [];
+  const iso = (v: unknown) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
 
   const ergebnis = await db.transaktion(async () => {
-    let angelegt = 0, doppelt = 0, zugeordnet = 0;
+    let angelegt = 0, doppelt = 0, zugeordnet = 0, geloescht = 0, verschoben = 0;
     for (const z of zeilen) {
       const betrag = Number(z.betrag);
-      if (!z.ref || !/^\d{4}-\d{2}-\d{2}$/.test(String(z.datum)) || !Number.isFinite(betrag) || betrag <= 0) continue;
+      if (!z.ref || !iso(z.datum) || !Number.isFinite(betrag) || betrag <= 0) continue;
       if (await db.eine("SELECT 1 FROM buchungen WHERE import_ref = ?", String(z.ref))) { doppelt++; continue; }
+      const am = iso(z.buchen_am) ? String(z.buchen_am) : String(z.datum);
+      if (am !== z.datum) verschoben++;
       await db.schreibe(
-        `INSERT INTO buchungen (datum, art, betrag, kategorie, empfaenger, konto, notiz, created_at, import_ref)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        z.datum, z.art === "eingang" ? "eingang" : "ausgang", betrag,
-        z.kategorie || null, z.empfaenger || null, konto, z.notiz || null, now(), String(z.ref)
+        `INSERT INTO buchungen (datum, art, betrag, kategorie, empfaenger, konto, notiz, created_at, import_ref, bank_datum)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        am, z.art === "eingang" ? "eingang" : "ausgang", betrag,
+        z.kategorie || null, z.empfaenger || null, konto, z.notiz || null, now(), String(z.ref), String(z.datum)
       );
       angelegt++;
     }
     for (const t of zuordnen) {
       if (!t.ref) continue;
       const r = await db.schreibe(
-        "UPDATE buchungen SET import_ref = ? WHERE id = ? AND import_ref IS NULL", String(t.ref), Number(t.buchung_id)
+        "UPDATE buchungen SET import_ref = ?, bank_datum = ? WHERE id = ? AND import_ref IS NULL",
+        String(t.ref), iso(t.bank_datum) ? String(t.bank_datum) : null, Number(t.buchung_id)
       );
       zugeordnet += r.zeilen;
     }
-    return { angelegt, doppelt, zugeordnet };
+    for (const id of loeschen) {
+      const r = await db.schreibe("DELETE FROM buchungen WHERE id = ? AND import_ref IS NULL", id);
+      if (r.zeilen) await db.schreibe("DELETE FROM fixkosten_buchungen WHERE buchung_id = ?", id);
+      geloescht += r.zeilen;
+    }
+    return { angelegt, doppelt, zugeordnet, geloescht, verschoben };
   });
   res.json(ergebnis);
 });
