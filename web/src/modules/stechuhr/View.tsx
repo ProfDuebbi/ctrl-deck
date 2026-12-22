@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  su, fmtHM, fmtClock, mondayOf, addDays, addMonths, localDate, minutesBetween,
+  su, fmtHM, fmtClock, mondayOf, addDays, addMonths, localDate, dauerAusFormular,
   spanne, monatKurz,
   type TimeEntry, type Status, type Project, type Stats, type VerlaufRow, type Zeitraum,
 } from "./api";
 import { ProjektePanel } from "./Projects";
 import { useConfirm } from "../../core/ui";
+import { useAktion } from "../../core/aktion";
 import { Icon } from "../../core/Icon";
 
 const QUELLE_LABEL: Record<string, string> = { stempel: "Stempel", manuell: "Manuell", uebertrag: "Übertrag" };
@@ -13,7 +14,7 @@ const QUELLE_LABEL: Record<string, string> = { stempel: "Stempel", manuell: "Man
 /** Frisches Formular. Als Funktion, damit das Datum auch dann stimmt, wenn die
  *  App ueber Mitternacht offen bleibt — sonst klebt es am Ladetag fest. */
 const leeresFormular = (projektId = "") => ({
-  datum: localDate(new Date()), von: "", bis: "", dauer: "", notiz: "", projektId,
+  datum: localDate(new Date()), von: "", bis: "", dauer: "", getippt: false, notiz: "", projektId,
 });
 
 export function View() {
@@ -31,15 +32,18 @@ export function View() {
   const [tick, setTick] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const [form, setForm] = useState(leeresFormular());
-  const [editId, setEditId] = useState<number | null>(null);
+  /** Der Eintrag, wie er gespeichert ist — daran haengt, ob die Dauer neu gerechnet wird. */
+  const [alt, setAlt] = useState<TimeEntry | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [stempelProjekt, setStempelProjekt] = useState<string>("");
 
   const datumRef = useRef<HTMLInputElement>(null);
   const vonRef = useRef<HTMLInputElement>(null);
   const bisRef = useRef<HTMLInputElement>(null);
+  const dauerRef = useRef<HTMLInputElement>(null);
 
   const flash = (m: string) => { setToast(m); setTimeout(() => setToast(null), 3500); };
+  const { laeuft, ausfuehren } = useAktion(flash);
 
   const { from, to, label } = useMemo(() => spanne(art, anker), [art, anker]);
 
@@ -107,10 +111,8 @@ export function View() {
     flash(p ? `Eingestempelt auf ${p.name}.` : "Eingestempelt. Die Zeit läuft.");
   }
 
-  async function punch() {
-    if (status.running) await ausstempeln();
-    else await einstempeln(Number(stempelProjekt) || null);
-  }
+  const punch = () =>
+    ausfuehren(() => (status.running ? ausstempeln() : einstempeln(Number(stempelProjekt) || null)));
 
   async function wechsle(projektId: number) {
     const r = await su.punchSwitch(projektId);
@@ -120,13 +122,23 @@ export function View() {
     flash(r.vorher ? `${fmtHM(r.vorher.minuten)} gebucht — weiter auf ${p?.name}.` : `Eingestempelt auf ${p?.name}.`);
   }
 
-  /** Aus der Projektuebersicht: einstempeln, oder — wenn schon etwas laeuft — umsteigen. */
+  /** Einstempeln, oder — wenn schon etwas laeuft — umsteigen. */
   const starteProjekt = (projektId: number) =>
-    status.running ? wechsle(projektId) : einstempeln(projektId);
+    ausfuehren(() => (status.running ? wechsle(projektId) : einstempeln(projektId)));
 
   // --- Formular -----------------------------------------------------------
 
   const upd = (patch: Partial<typeof form>) => { setForm({ ...form, ...patch }); setFormError(null); };
+  /** Uhrzeit geaendert: Beim Bearbeiten laeuft die angezeigte Dauer mit, solange sie niemand getippt hat. */
+  const updZeit = (patch: { von?: string; bis?: string }) => {
+    const neu = { ...form, ...patch };
+    if (alt && !form.getippt) {
+      const d = dauerAusFormular(neu, alt);
+      neu.dauer = "minuten" in d ? String(d.minuten) : "";
+    }
+    upd(neu);
+  };
+  const leeren = () => { setAlt(null); setFormError(null); setForm(leeresFormular(form.projektId)); }; // Projekt bleibt stehen
   const fail = (msg: string, el?: HTMLInputElement | null) => { setFormError(msg); el?.focus(); };
 
   async function submit(e: React.FormEvent) {
@@ -144,45 +156,37 @@ export function View() {
     if (vonBad || bisBad)
       return fail("Die Uhrzeit ist unvollständig — bitte Stunde und Minute angeben.", vonBad ? vonRef.current : bisRef.current);
 
-    if (form.von && !form.bis) return fail("Es fehlt die Uhrzeit bei „bis“.", bisRef.current);
-    if (!form.von && form.bis) return fail("Es fehlt die Uhrzeit bei „von“.", vonRef.current);
-
-    let minuten: number;
-    if (form.von && form.bis) {
-      const dauer = minutesBetween(form.von, form.bis);
-      if (dauer == null) return fail("„von“ und „bis“ sind identisch — das ergibt keine Dauer.", bisRef.current);
-      minuten = dauer;
-    } else {
-      if (!form.dauer.trim()) return fail("Bitte von und bis angeben — oder eine Dauer in Minuten.", vonRef.current);
-      minuten = Number(form.dauer);
-      if (!Number.isFinite(minuten) || minuten <= 0) return fail("Die Dauer muss eine Zahl größer als 0 sein.");
-    }
+    const ergebnis = dauerAusFormular(form, alt);
+    if ("fehler" in ergebnis)
+      return fail(ergebnis.fehler, { von: vonRef, bis: bisRef, dauer: dauerRef }[ergebnis.feld].current);
+    const { minuten } = ergebnis;
 
     const payload = {
       datum: form.datum,
       start: form.von || null,
       ende: form.bis || null,
-      minuten: Math.round(minuten),
+      minuten,
       notiz: form.notiz || null,
       projektId: Number(form.projektId) || null,
     };
-    if (editId != null) await su.update(editId, payload);
-    else await su.create(payload);
-    setForm(leeresFormular(form.projektId)); // Projekt bleibt stehen
-    setEditId(null);
-    setFormError(null);
-    await alles();
-    flash(editId != null ? "Eintrag aktualisiert." : `Eintrag gespeichert: ${fmtHM(Math.round(minuten))}.`);
+    await ausfuehren(async () => {
+      if (alt) await su.update(alt.id, payload);
+      else await su.create(payload);
+      leeren();
+      await alles();
+      flash(`Eintrag ${alt ? "aktualisiert" : "gespeichert"}: ${fmtHM(minuten)}.`);
+    });
   }
 
   function edit(r: TimeEntry) {
-    setEditId(r.id);
+    setAlt(r);
     setFormError(null);
     setForm({
       datum: r.datum,
       von: r.start ?? "",
       bis: r.ende ?? "",
-      dauer: r.start && r.ende ? "" : String(r.minuten),
+      dauer: String(r.minuten),
+      getippt: false,
       notiz: r.notiz ?? "",
       projektId: r.projekt_id ? String(r.projekt_id) : "",
     });
@@ -192,9 +196,12 @@ export function View() {
   async function del(id: number) {
     const ok = await confirm({ title: "Eintrag löschen", message: "Diesen Zeiteintrag wirklich löschen?", confirmLabel: "Löschen", danger: true });
     if (!ok) return;
-    await su.remove(id);
-    await alles();
-    flash("Eintrag gelöscht.");
+    await ausfuehren(async () => {
+      await su.remove(id);
+      if (alt?.id === id) leeren();
+      await alles();
+      flash("Eintrag gelöscht.");
+    });
   }
 
   // --- Navigation ---------------------------------------------------------
@@ -231,7 +238,7 @@ export function View() {
               {aktiveProjekte.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
           )}
-          <button className={`btn punch-btn ${status.running ? "stop" : ""}`} onClick={punch}>
+          <button className={`btn punch-btn ${status.running ? "stop" : ""}`} onClick={punch} disabled={laeuft}>
             {status.running ? <><Icon name="stopp" /> Ausstempeln</> : <><Icon name="abspielen" /> Einstempeln</>}
           </button>
         </div>
@@ -244,7 +251,7 @@ export function View() {
           {aktiveProjekte
             .filter((p) => p.id !== status.projektId)
             .map((p) => (
-              <button key={p.id} className={`chip p-${p.farbe}`} onClick={() => wechsle(p.id)}>
+              <button key={p.id} className={`chip p-${p.farbe}`} disabled={laeuft} onClick={() => starteProjekt(p.id)}>
                 {p.name}
               </button>
             ))}
@@ -256,7 +263,7 @@ export function View() {
         projects={projects}
         laufendId={status.projektId}
         laeuft={status.running}
-        onStarten={starteProjekt}
+        onStarten={async (id) => { await starteProjekt(id); }}
         onAusstempeln={ausstempeln}
         onChanged={alles}
       />
@@ -356,9 +363,9 @@ export function View() {
       {/* Manueller Eintrag */}
       <form className={`entry-form ${formError ? "has-error" : ""}`} onSubmit={submit} noValidate>
         <input ref={datumRef} type="date" title="Datum" value={form.datum} onChange={(e) => upd({ datum: e.target.value })} />
-        <input ref={vonRef} type="time" title="von" value={form.von} onChange={(e) => upd({ von: e.target.value })} />
-        <input ref={bisRef} type="time" title="bis" value={form.bis} onChange={(e) => upd({ bis: e.target.value })} />
-        <input type="number" min="1" placeholder="oder Dauer (Min)" value={form.dauer} onChange={(e) => upd({ dauer: e.target.value })} style={{ maxWidth: 140 }} />
+        <input ref={vonRef} type="time" title="von" value={form.von} onChange={(e) => updZeit({ von: e.target.value })} />
+        <input ref={bisRef} type="time" title="bis" value={form.bis} onChange={(e) => updZeit({ bis: e.target.value })} />
+        <input ref={dauerRef} inputMode="numeric" title="Dauer in Minuten" placeholder="oder Dauer (Min)" value={form.dauer} onChange={(e) => upd({ dauer: e.target.value, getippt: true })} style={{ maxWidth: 140 }} />
         <select title="Projekt" value={form.projektId} onChange={(e) => upd({ projektId: e.target.value })}>
           <option value="">— ohne Projekt —</option>
           {projects.map((p) => (
@@ -366,9 +373,9 @@ export function View() {
           ))}
         </select>
         <input className="wide" placeholder="Notiz — woran hast du gearbeitet?" value={form.notiz} onChange={(e) => upd({ notiz: e.target.value })} />
-        <button className="btn" type="submit">{editId != null ? "Speichern" : <><Icon name="plus" /> Hinzufügen</>}</button>
-        {editId != null && (
-          <button type="button" className="btn ghost" onClick={() => { setEditId(null); setFormError(null); setForm(leeresFormular(form.projektId)); }}>
+        <button className="btn" type="submit" disabled={laeuft}>{alt ? "Speichern" : <><Icon name="plus" /> Hinzufügen</>}</button>
+        {alt && (
+          <button type="button" className="btn ghost" onClick={leeren}>
             Abbrechen
           </button>
         )}

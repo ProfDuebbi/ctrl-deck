@@ -1,15 +1,39 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../core/Icon";
+import { useAktion } from "../../core/aktion";
 import { Modal, useConfirm } from "../../core/ui";
 import { Aufschliessen } from "../tresor/Aufschliessen";
+import { machFach } from "../tresor/entwurfsfach";
 import { holeSchluessel, useEntsperrt } from "../tresor/vault";
+import { LadeFehler } from "../tresor/LadeFehler";
+import { SicherungsHinweis } from "../tresor/SicherungsHinweis";
 import { Vorschau } from "./Vorschau";
 import {
-  dk, dateiHochladen, dateienUmschluesseln, datumDe, dokumentAusDatei, groesseText,
-  istVorschaubar, leererEntwurf, schlagwortListe, zumAnzeigen, zumBearbeiten, zumSenden,
+  dk, dateiHochladen, datumDe, dokumentAendern, dokumentAusDatei, groesseText,
+  istVorschaubar, leererEntwurf, mussUmgestelltWerden, schlagwortListe, zumAnzeigen, zumBearbeiten, zumSenden,
   ablaufStatus, ablaufText, MAX_DATEI_BYTES, OHNE_TITEL, VORWARN_STANDARD,
   type Datei, type Dokument, type DokumentRoh, type Entwurf,
 } from "./api";
+
+/**
+ * Das offene Formular. Es liegt ausserhalb der Ansicht, damit weder ein
+ * Modulwechsel noch das Ende der Sitzung Getipptes verschluckt — und damit ein
+ * vertraulicher Text beim Sperren verschlossen wird, statt im Dialog lesbar
+ * stehen zu bleiben (siehe `entwurfsfach.ts`).
+ */
+interface Formularstand {
+  id: number | null;
+  /** So stand es beim Oeffnen. */
+  vorher: Entwurf;
+  entwurf: Entwurf;
+}
+const unveraendert = (f: Formularstand) =>
+  (Object.keys(f.vorher) as (keyof Entwurf)[]).every((k) => f.entwurf[k] === f.vorher[k]);
+const formularFach = machFach<Formularstand>((f) =>
+  !f.entwurf.verschluesselt && !f.vorher.verschluesselt ? "offen"
+    : unveraendert(f) ? "verwerfen" : "verschliessen"
+);
+const setFormular = formularFach.lege;
 
 /**
  * DOKUMENTENABLAGE — der Aktenschrank.
@@ -28,29 +52,50 @@ export function View() {
   const entsperrt = useEntsperrt();
 
   const [roh, setRoh] = useState<DokumentRoh[] | null>(null);
+  /** Die Liste liess sich nicht holen — das ist etwas anderes als eine leere. */
+  const [ladeFehler, setLadeFehler] = useState(false);
   const [liste, setListe] = useState<Dokument[]>([]);
   const [kategorien, setKategorien] = useState<string[]>([]);
   const [fach, setFach] = useState<string | null>(null);
   const [suchtext, setSuchtext] = useState("");
   const [papierkorb, setPapierkorb] = useState(false);
   const [offenId, setOffenId] = useState<number | null>(null);
-  const [formular, setFormular] = useState<{ id: number | null; entwurf: Entwurf } | null>(null);
+  const { inhalt: formular, verschlossen: formularZu } = formularFach.useStand();
   const [formFehler, setFormFehler] = useState<string | null>(null);
-  const [vorschau, setVorschau] = useState<{ datei: Datei; chiffriert: boolean } | null>(null);
+  const [vorschau, setVorschau] = useState<Datei | null>(null);
   const [toast, setToast] = useState<string | null>(null);
-  const [laeuft, setLaeuft] = useState<string | null>(null);
+  /** Was gerade laeuft, als Satz — Dateien brauchen manchmal einen Moment. */
+  const [stand, setStand] = useState<string | null>(null);
   /** Ueber welchem Ziel schwebt gerade eine gezogene Datei? */
   const [ueber, setUeber] = useState<string | null>(null);
   const dateiFeld = useRef<HTMLInputElement>(null);
   const ablegeFeld = useRef<HTMLInputElement>(null);
 
   const flash = (m: string) => { setToast(m); setTimeout(() => setToast(null), 3500); };
+  const { laeuft: speichert, ausfuehren: imFormular } = useAktion(setFormFehler);
+  const { laeuft: beschaeftigt, ausfuehren } = useAktion(flash);
 
   const laden = useCallback(async (imPapierkorb: boolean) => {
-    setRoh(await dk.liste(imPapierkorb));
+    try {
+      setRoh(await dk.liste(imPapierkorb));
+      setLadeFehler(false);
+    } catch {
+      setLadeFehler(true);
+    }
   }, []);
 
-  useEffect(() => { laden(papierkorb); }, [laden, papierkorb]);
+  useEffect(() => { void laden(papierkorb); }, [laden, papierkorb]);
+
+  // Beim Verlassen bleibt nur liegen, woran auch jemand etwas geaendert hat.
+  useEffect(() => () => {
+    const f = formularFach.lies().inhalt;
+    if (f && unveraendert(f)) setFormular(null);
+  }, []);
+
+  // Sperrt der Tresor, geht auch das Bild eines verschluesselten Dokuments zu.
+  useEffect(() => {
+    if (!entsperrt) setVorschau((f) => (f?.chiffriert ? null : f));
+  }, [entsperrt]);
   useEffect(() => { dk.kategorien().then(setKategorien).catch(() => setKategorien([])); }, [roh]);
 
   /*
@@ -100,13 +145,17 @@ export function View() {
   function neu() {
     const e = leererEntwurf();
     if (fach && fach !== "Ohne Fach") e.kategorie = fach;
-    setFormular({ id: null, entwurf: e });
+    setFormular({ id: null, vorher: e, entwurf: e });
     setFormFehler(null);
   }
 
   function bearbeiten(d: Dokument) {
-    if (d.zu) return;
-    setFormular({ id: d.id, entwurf: zumBearbeiten(d) });
+    // Ein unlesbares Dokument kaeme mit leeren Feldern ins Formular, und
+    // Speichern ueberschriebe damit das Chiffrat, das vielleicht noch zu
+    // retten ist (falscher Schluessel, zurueckgespielte Sicherung).
+    if (d.zu || d.defekt) return;
+    const e = zumBearbeiten(d);
+    setFormular({ id: d.id, vorher: e, entwurf: e });
     setFormFehler(null);
   }
 
@@ -117,40 +166,32 @@ export function View() {
     if (e.verschluesselt && !entsperrt)
       return setFormFehler("Zum Verschlüsseln muss der Tresor offen sein.");
     const key = entsperrt ? holeSchluessel() : null;
-    // Wird die Verschluesselung umgestellt, muessen die ANHAENGENDEN DATEIEN
-    // mit. Sonst behauptet der Eintrag, verschluesselt zu sein, waehrend seine
-    // Dateien im Klartext liegen — und beim naechsten Oeffnen scheitert das
-    // Entschluesseln. Der Server kann das nicht tun, er kennt den Schluessel
-    // nicht; also laeuft es hier, Datei fuer Datei.
     const alt = formular.id == null ? null : liste.find((d) => d.id === formular.id);
-    const wechsel = alt != null && !!alt.verschluesselt !== e.verschluesselt && alt.dateien.length > 0;
-    if (wechsel && !entsperrt)
+    if (!key && alt?.dateien.some((f) => mussUmgestelltWerden(f, e.verschluesselt)))
       return setFormFehler("Zum Umstellen der Dateien muss der Tresor offen sein.");
-    try {
-      if (wechsel) {
-        setLaeuft(
-          alt!.dateien.length === 1
-            ? "Die Datei wird umgestellt…"
-            : `${alt!.dateien.length} Dateien werden umgestellt…`
-        );
-        await dateienUmschluesseln(alt!.id, alt!.dateien, !!alt!.verschluesselt, e.verschluesselt, key);
-      }
-      const nutzlast = await zumSenden({ ...e, titel: e.titel.trim() }, key);
+
+    setFormFehler(null);
+    let id = formular.id;
+    const fertig = await imFormular(async () => {
+      const sauber = { ...e, titel: e.titel.trim() };
       if (formular.id == null) {
-        const { id } = await dk.anlegenRoh(nutzlast);
+        id = (await dk.anlegenRoh(await zumSenden(sauber, key))).id;
         setOffenId(id);
       } else {
-        await dk.aendernRoh(formular.id, nutzlast);
+        await dokumentAendern(formular.id, sauber, key, (nummer, von) =>
+          setStand(von === 1 ? "Die Datei wird umgestellt…" : `Datei ${nummer} von ${von} wird umgestellt…`)
+        );
       }
-      setFormular(null);
-      setFormFehler(null);
-      await laden(papierkorb);
-      flash(formular.id == null ? "Dokument angelegt." : "Dokument geändert.");
-    } catch (err) {
-      setFormFehler(err instanceof Error ? err.message : "Speichern fehlgeschlagen.");
-    } finally {
-      setLaeuft(null);
+    });
+    setStand(null);
+    if (fertig) {
+      // Dateien umzustellen dauert. Wer dabei weitertippt, behaelt den Dialog.
+      const jetzt = formularFach.lies().inhalt;
+      setFormular(jetzt && jetzt !== formular ? { ...jetzt, id, vorher: e } : null);
     }
+    // Auch nach einem Fehler: Der Eintrag selbst kann schon gespeichert sein.
+    if (fertig || formular.id != null) await laden(papierkorb);
+    if (fertig) flash(formular.id == null ? "Dokument angelegt." : "Dokument geändert.");
   }
 
   async function loeschen(d: Dokument) {
@@ -164,17 +205,19 @@ export function View() {
       danger: true,
     });
     if (!ok) return;
-    await dk.loeschen(d.id, endgueltig);
-    if (offenId === d.id) setOffenId(null);
-    await laden(papierkorb);
-    flash(endgueltig ? "Endgültig gelöscht." : "In den Papierkorb gelegt.");
+    await ausfuehren(async () => {
+      await dk.loeschen(d.id, endgueltig);
+      if (offenId === d.id) setOffenId(null);
+      await laden(papierkorb);
+      flash(endgueltig ? "Endgültig gelöscht." : "In den Papierkorb gelegt.");
+    });
   }
 
-  async function zurueckholen(d: Dokument) {
+  const zurueckholen = (d: Dokument) => ausfuehren(async () => {
     await dk.zurueck(d.id);
     await laden(papierkorb);
     flash("Zurückgeholt.");
-  }
+  });
 
   async function papierkorbLeeren() {
     const ok = await confirm({
@@ -183,9 +226,11 @@ export function View() {
       confirmLabel: "Leeren", danger: true,
     });
     if (!ok) return;
-    await dk.papierkorbLeeren();
-    await laden(true);
-    flash("Papierkorb geleert.");
+    await ausfuehren(async () => {
+      await dk.papierkorbLeeren();
+      await laden(true);
+      flash("Papierkorb geleert.");
+    });
   }
 
   // --- Dateien ------------------------------------------------------------
@@ -237,7 +282,7 @@ export function View() {
     let gezaehlt = 0;
     let letzte: number | null = null;
     for (const [i, datei] of stapel.entries()) {
-      setLaeuft(stapel.length === 1 ? `„${datei.name}" wird abgelegt…` : `Datei ${i + 1} von ${stapel.length}…`);
+      setStand(stapel.length === 1 ? `„${datei.name}" wird abgelegt…` : `Datei ${i + 1} von ${stapel.length}…`);
       try {
         letzte = await dokumentAusDatei(datei, kategorie, false, null);
         gezaehlt++;
@@ -245,7 +290,7 @@ export function View() {
         flash(err instanceof Error ? err.message : `„${datei.name}" ließ sich nicht ablegen.`);
       }
     }
-    setLaeuft(null);
+    setStand(null);
     if (ablegeFeld.current) ablegeFeld.current.value = "";
     if (gezaehlt === 0) return;
     if (gezaehlt === 1 && letzte != null) setOffenId(letzte);
@@ -278,8 +323,10 @@ export function View() {
       confirmLabel: "Entfernen", danger: true,
     });
     if (!ok) return;
-    await dk.dateiLoeschen(f.id);
-    await laden(papierkorb);
+    await ausfuehren(async () => {
+      await dk.dateiLoeschen(f.id);
+      await laden(papierkorb);
+    });
   }
 
   // --- Anzeige ------------------------------------------------------------
@@ -331,14 +378,19 @@ export function View() {
           )}
       </div>
 
-      {laeuft && <div className="dk-laeuft" role="status">{laeuft}</div>}
+      {stand && <div className="dk-laeuft" role="status">{stand}</div>}
 
-      {zugeschlossen > 0 && !papierkorb && (
+      {!entsperrt && (formularZu || (zugeschlossen > 0 && !papierkorb)) && (
         <div className="panel dk-warnung">
           <span>
-            <Icon name="schloss" /> {zugeschlossen}{" "}
-            {zugeschlossen === 1 ? "Dokument ist verschlüsselt" : "Dokumente sind verschlüsselt"}
-            {" "}— Titel, Notiz und Dateien bleiben zu, bis der Tresor offen ist.
+            <Icon name="schloss" />{" "}
+            {formularZu
+              ? "Der Tresor hat sich gesperrt und deine angefangene Eingabe mit eingeschlossen. Nach dem Aufschließen steht sie wieder da."
+              : <>
+                  {zugeschlossen}{" "}
+                  {zugeschlossen === 1 ? "Dokument ist verschlüsselt" : "Dokumente sind verschlüsselt"}
+                  {" "}— Titel, Notiz und Dateien bleiben zu, bis der Tresor offen ist.
+                </>}
           </span>
           <Aufschliessen hinweis="" />
         </div>
@@ -383,7 +435,10 @@ export function View() {
               Loslassen{fach && fach !== "Ohne Fach" ? ` — landet in „${fach}"` : ""}
             </p>
           )}
-          {roh === null && <p className="empty">lädt…</p>}
+          {ladeFehler && (
+            <LadeFehler text="Die Dokumente ließen sich nicht laden." onErneut={() => laden(papierkorb)} />
+          )}
+          {roh === null && !ladeFehler && <p className="empty">lädt…</p>}
           {roh !== null && sichtbar.length === 0 && (
             <p className="empty">
               {papierkorb
@@ -400,7 +455,12 @@ export function View() {
             return (
               <div className={`panel dk-karte ${auf ? "auf" : ""}`} key={d.id}>
                 <div className="dk-kopf" onClick={() => setOffenId(auf ? null : d.id)} role="button" tabIndex={0}
-                  onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOffenId(auf ? null : d.id); } }}>
+                  onKeyDown={(e) => {
+                    // Nur der Kopf selbst: Die Knoepfe darin sind auch per Tastatur bedienbar.
+                    if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+                    e.preventDefault();
+                    setOffenId(auf ? null : d.id);
+                  }}>
                   <span className="dk-titel">
                     {d.zu ? <em className="dk-zu"><Icon name="schloss" /> Verschlüsseltes Dokument</em>
                       : d.defekt ? <em className="dk-zu">— nicht lesbar —</em>
@@ -422,11 +482,16 @@ export function View() {
                   </span>
                   <span className="cell-actions" onClick={(e) => e.stopPropagation()}>
                     {papierkorb ? (
-                      <button className="icon-btn" title="Zurückholen" onClick={() => zurueckholen(d)}>
+                      <button className="icon-btn" title="Zurückholen" disabled={beschaeftigt} onClick={() => zurueckholen(d)}>
                         <Icon name="zurueckholen" />
                       </button>
                     ) : (
-                      <button className="icon-btn" title="Bearbeiten" disabled={d.zu} onClick={() => bearbeiten(d)}>
+                      <button
+                        className="icon-btn"
+                        title={d.defekt ? "Nicht lesbar, deshalb auch nicht zu bearbeiten" : "Bearbeiten"}
+                        disabled={d.zu || d.defekt}
+                        onClick={() => bearbeiten(d)}
+                      >
                         <Icon name="bearbeiten" />
                       </button>
                     )}
@@ -442,6 +507,13 @@ export function View() {
                       <Aufschliessen hinweis="Dieses Dokument ist verschlüsselt. Zum Ansehen den Tresor aufschließen." />
                     ) : (
                       <>
+                        {d.defekt && (
+                          <p className="dk-notiz">
+                            Titel und Notiz dieses Dokuments lassen sich mit dem aktuellen Schlüssel nicht
+                            entschlüsseln. Es bleibt unverändert liegen, falls der passende Schlüssel
+                            wieder auftaucht, etwa aus einer Sicherung.
+                          </p>
+                        )}
                         <dl className="dk-daten">
                           {d.ablageort && (
                             <><dt>Wo es liegt</dt><dd>{d.ablageort}</dd></>
@@ -475,11 +547,19 @@ export function View() {
                               <Icon name={f.typ.startsWith("image/") ? "bild" : "dokument"} />
                               <button
                                 className="dk-dateiname"
-                                onClick={() => setVorschau({ datei: f, chiffriert: !!d.verschluesselt })}
+                                onClick={() => setVorschau(f)}
                                 title={istVorschaubar(f.typ) ? "Ansehen" : "Herunterladen"}
                               >
                                 {f.name}
                               </button>
+                              {f.chiffriert !== !!d.verschluesselt && (
+                                <span
+                                  className="dk-schloss"
+                                  title={"Beim letzten Umstellen nicht mitgekommen. Dokument bearbeiten und speichern holt es nach."}
+                                >
+                                  <Icon name="warnung" /> {f.chiffriert ? "noch verschlüsselt" : "noch unverschlüsselt"}
+                                </span>
+                              )}
                               <span className="dk-dateigroesse">{groesseText(f.groesse)}</span>
                               {!papierkorb && (
                                 <button className="icon-btn danger" title="Datei entfernen" onClick={() => dateiLoeschen(d, f)}>
@@ -523,23 +603,26 @@ export function View() {
             entwurf={formular.entwurf}
             kategorien={kategorien}
             entsperrt={entsperrt}
+            liegtOffen={formular.id != null && !liste.find((d) => d.id === formular.id)?.verschluesselt}
             aendern={(patch) => {
-              setFormular({ ...formular, entwurf: { ...formular.entwurf, ...patch } });
+              const f = formularFach.lies().inhalt;
+              if (f) setFormular({ ...f, entwurf: { ...f.entwurf, ...patch } });
               setFormFehler(null);
             }}
           />
           {formFehler && <div className="form-error" role="alert"><Icon name="warnung" /> {formFehler}</div>}
           <div className="modal-actions">
             <button className="btn ghost" onClick={() => { setFormular(null); setFormFehler(null); }}>Abbrechen</button>
-            <button className="btn" onClick={speichern}>Speichern</button>
+            <button className="btn" onClick={speichern} disabled={speichert}>
+              {speichert ? "wird gespeichert…" : "Speichern"}
+            </button>
           </div>
         </Modal>
       )}
 
-      {vorschau && (
+      {vorschau && !(vorschau.chiffriert && !entsperrt) && (
         <Vorschau
-          datei={vorschau.datei}
-          chiffriert={vorschau.chiffriert}
+          datei={vorschau}
           schluessel={entsperrt ? holeSchluessel() : null}
           onClose={() => setVorschau(null)}
         />
@@ -552,11 +635,13 @@ export function View() {
 
 /** Das Formular selbst — ausgelagert, weil die Ansicht sonst nicht mehr zu lesen ist. */
 function Formular({
-  entwurf, kategorien, entsperrt, aendern,
+  entwurf, kategorien, entsperrt, liegtOffen, aendern,
 }: {
   entwurf: Entwurf;
   kategorien: string[];
   entsperrt: boolean;
+  /** Das Dokument gibt es schon, und bisher ist es unverschluesselt. */
+  liegtOffen: boolean;
   aendern: (patch: Partial<Entwurf>) => void;
 }) {
   return (
@@ -643,6 +728,7 @@ function Formular({
           </em>
         </span>
       </label>
+      {liegtOffen && entwurf.verschluesselt && <SicherungsHinweis />}
     </div>
   );
 }

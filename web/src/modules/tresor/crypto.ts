@@ -13,7 +13,9 @@
  *
  * AES-GCM prueft beim Entschluesseln selbst, ob Schluessel und Daten
  * zusammenpassen — ein falsches Passwort scheitert also mit einem Fehler statt
- * mit Buchstabensalat. Eine zusaetzliche Passwortprobe braucht es nicht.
+ * mit Buchstabensalat. Eine zusaetzliche Passwortprobe braucht es nicht; nur
+ * der Wiederherstellungsschluessel braucht eine (`schluesselPruefen` in api.ts),
+ * weil er das Auswickeln ueberspringt.
  */
 
 const enc = new TextEncoder();
@@ -115,7 +117,12 @@ export async function wiederherstellungsSchluessel(dek: CryptoKey): Promise<stri
 }
 
 export function schluesselAusText(text: string): Promise<CryptoKey> {
-  const roh = ausB64(text.replace(/[\s-]/g, ""));
+  let roh: Uint8Array<ArrayBuffer>;
+  try {
+    roh = ausB64(text.replace(/[\s-]/g, ""));
+  } catch {
+    return Promise.reject(new Error("Der Schlüssel enthält ein Zeichen, das darin nicht vorkommen kann."));
+  }
   if (roh.length !== 32) return Promise.reject(new Error("Der Schlüssel hat nicht die richtige Länge."));
   return subtle().importKey("raw", roh, { name: "AES-GCM", length: 256 }, true, [
     "encrypt",
@@ -142,6 +149,10 @@ export async function entschluesseln(key: CryptoKey, marke: string): Promise<str
   );
   return dec.decode(klar);
 }
+
+/** Hat dieser Text die Form, die `verschluesseln` liefert? */
+export const istChiffrat = (text: string): boolean =>
+  /^v1:[A-Za-z0-9+/]{16}:[A-Za-z0-9+/]+={0,2}$/.test(text);
 
 /** Dateiinhalt: die 12 Byte Zufall stehen vorn, danach das Paket. */
 export async function verschluesselnBytes(key: CryptoKey, daten: ArrayBuffer): Promise<Uint8Array> {

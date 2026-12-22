@@ -66,6 +66,39 @@ export function monatsLabel(x: string, mitJahr = false): string {
   return mitJahr ? `${kurz} ${String(j).slice(2)}` : kurz;
 }
 
+/**
+ * Welche x-Punkte bekommen eine Beschriftung?
+ *
+ * Etwa jeder `schritt`-te — und der letzte nur dann, wenn er nicht in den
+ * vorletzten hineinläuft. Sonst stand dort „Jul 26Aug 26" übereinander.
+ *
+ * Fallen mehrere Punkte in denselben Monat (ein Zähler, öfter abgelesen), trägt
+ * nur der erste davon den Namen. Sonst las sich die Achse „Nov Dez Dez Dez".
+ */
+export function beschriftete(punkte: Messpunkt[], schritt: number): Set<number> {
+  const raus = new Set<number>();
+  const neuerMonat = (i: number) => i === 0 || punkte[i].x !== punkte[i - 1].x;
+  let zuletzt = -Infinity;
+  punkte.forEach((_, i) => {
+    if (!neuerMonat(i) || i - zuletzt < schritt) return;
+    raus.add(i);
+    zuletzt = i;
+  });
+  const letzter = punkte.length - 1;
+  if (letzter >= 0 && neuerMonat(letzter) && letzter - zuletzt >= Math.max(1, Math.ceil(schritt * 0.6)))
+    raus.add(letzter);
+  return raus;
+}
+
+/**
+ * Wie viele x-Beschriftungen passen nebeneinander, ohne sich zu überlappen?
+ * Lieber jede zweite als übereinandergedruckte.
+ */
+export function schrittweite(anzahl: number, breite: number, proLabel = 44): number {
+  const passt = Math.max(1, Math.floor(breite / proLabel));
+  return Math.ceil(anzahl / passt);
+}
+
 /** Spannt die Reihe über mehr als ein Kalenderjahr? Dann braucht sie Jahreszahlen. */
 export const mehrereJahre = (punkte: Messpunkt[]) =>
   new Set(punkte.map((p) => p.x.slice(0, 4))).size > 1;
@@ -112,6 +145,43 @@ export function achse(max: number, ziel = 4): { max: number; linien: number[] } 
   const linien: number[] = [];
   for (let v = 0; v <= obergrenze + schritt / 2; v += schritt) linien.push(Math.round(v * 1e6) / 1e6);
   return { max: obergrenze, linien };
+}
+
+// --- Veränderung -----------------------------------------------------------
+
+/**
+ * Letzter VOLLER Monat gegen den davor.
+ *
+ * Der laufende Monat bleibt außen vor: am 6. August gegen den ganzen Juli zu
+ * rechnen ergäbe immer einen Absturz. Verglichen wird also Juli gegen Juni.
+ * Hat ein Monat mehrere Punkte, zählt sein letzter — „Dez gegen Dez" wäre
+ * kein Vergleich.
+ *
+ * Die Angabe ist FARBLICH NEUTRAL, und das ist eine Entscheidung: „mehr" ist
+ * je nach Modul gut (erledigte Aufgaben), schlecht (fremde Vorfälle) oder
+ * weder noch (erfasste Zeit). Ein grüner Pfeil an einer steigenden Lärmkurve
+ * wäre schlicht gelogen. Der Pfeil sagt die Richtung, die Bewertung bleibt
+ * beim Leser — Regel 3 sagt, Farbe bedeutet etwas, also färben wir nichts,
+ * was wir nicht wissen.
+ */
+export function veraenderung(daten: Pick<Diagramm, "form" | "reihen">, laufenderMonat: string) {
+  if (daten.form === "balken") return null;
+
+  // Beim Spiegel zählt der Saldo, nicht eine der beiden Richtungen.
+  const werte: Messpunkt[] =
+    daten.form === "spiegel" && daten.reihen.length > 1
+      ? daten.reihen[0].punkte.map((p, i) => ({ x: p.x, y: p.y - (daten.reihen[1].punkte[i]?.y ?? 0) }))
+      : daten.reihen[0].punkte;
+
+  const voll = werte.filter((p) => p.x !== laufenderMonat);
+  const jetzt = voll[voll.length - 1];
+  const davor = voll.filter((p) => p.x !== jetzt.x).pop();
+  if (!davor) return null;
+  // Prozent von null ist keine Zahl, sondern eine Division durch null.
+  if (davor.y === 0) return null;
+  const prozent = Math.round(((jetzt.y - davor.y) / Math.abs(davor.y)) * 100);
+  if (prozent === 0) return null;
+  return { prozent, jetzt, davor };
 }
 
 // --- Glatte Kurve ----------------------------------------------------------

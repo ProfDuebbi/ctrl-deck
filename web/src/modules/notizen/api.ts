@@ -71,6 +71,9 @@ export const nz = {
 
 // --- Ver- und Entschluesseln ---------------------------------------------
 
+/** Dieselbe Grenze wie im Server. */
+const MAX_INHALT = 200_000;
+
 /**
  * Macht aus dem Entwurf das, was auf die Leitung geht.
  *
@@ -87,6 +90,10 @@ export async function zumSenden(e: Entwurf, key: CryptoKey | null): Promise<Reco
   };
   if (!e.verschluesselt) return { ...gemeinsam, titel: e.titel, inhalt: e.inhalt };
   if (!key) throw new Error("Der Tresor ist verschlossen — die Notiz wurde nicht gespeichert.");
+  // Der Server sieht nur ein Chiffrat und kann die Zeichen nicht zaehlen. Ohne
+  // die Pruefung hier liesse sich die Verschluesselung spaeter nicht aufheben.
+  if (e.inhalt.length > MAX_INHALT)
+    throw new Error(`Die Notiz ist zu lang (höchstens ${MAX_INHALT.toLocaleString("de-DE")} Zeichen).`);
   return {
     ...gemeinsam,
     titel: await verschluesseln(key, e.titel),
@@ -136,7 +143,7 @@ export function kurzfassung(md: string): string {
     .replace(/^\s{0,3}[#>]+\s*/gm, "")
     .replace(/^\s*[-*+]\s+(\[[ xX]\]\s*)?/gm, "")
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/[*_`~]/g, "")
+    .replace(/[*`~]|(?<![\p{L}\p{N}])_+|_+(?![\p{L}\p{N}])/gu, "") // `foto_2024.jpg` behaelt seinen Strich
     .replace(/\s+/g, " ")
     .trim();
   return text.length > 180 ? `${text.slice(0, 179)}…` : text;
@@ -171,11 +178,4 @@ export function wannText(iso: string): string {
 export function datumDe(iso: string): string {
   const [j, m, t] = iso.split("-");
   return `${t}.${m}.${j}`;
-}
-
-/** Lokales Heute als YYYY-MM-DD. `toISOString()` waere UTC (siehe CLAUDE.md). */
-export function heuteLokal(): string {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }

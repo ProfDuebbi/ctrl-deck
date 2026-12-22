@@ -1,4 +1,5 @@
-import type { Task } from "./api";
+import { heuteLokal } from "../../core/eingabe";
+import { tagText, type Task } from "./api";
 
 export function notificationsSupported(): boolean {
   return typeof window !== "undefined" && "Notification" in window;
@@ -30,6 +31,12 @@ function markNotified(t: Task): void {
   localStorage.setItem(key(t), "1");
 }
 
+/** Die Zeile unter dem Titel. „Heute fällig" stand frueher auch bei Aufgaben von letzter Woche. */
+export function faelligText(t: Pick<Task, "faellig_datum" | "faellig_zeit">, heute = heuteLokal()): string {
+  if (t.faellig_datum && t.faellig_datum < heute) return `Fällig seit ${tagText(t.faellig_datum)}`;
+  return t.faellig_zeit ? `Heute fällig, ${t.faellig_zeit} Uhr` : "Heute fällig";
+}
+
 /**
  * Zeigt für fällige, noch nicht gemeldete Aufgaben eine Desktop-Benachrichtigung
  * und gibt die neu gemeldeten zurück (für einen zusätzlichen In-App-Hinweis).
@@ -42,9 +49,7 @@ export function notifyDue(due: Task[]): Task[] {
   for (const t of fresh) {
     markNotified(t);
     if (canPopup) {
-      const body = [t.faellig_zeit ? `Fällig ${t.faellig_zeit}` : "Heute fällig", t.notiz]
-        .filter(Boolean)
-        .join(" · ");
+      const body = [faelligText(t), t.notiz].filter(Boolean).join(" · ");
       try {
         new Notification(`🔔 ${t.titel}`, { body, tag: `cd-task-${t.id}` });
       } catch {

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
+import { fehlerSatz, useAktion } from "./aktion";
 import { Modal, useConfirm } from "./ui";
 import { Icon } from "./Icon";
 
@@ -72,40 +73,43 @@ function ExternPanel({ frisch }: { frisch: number }) {
   const [pfad, setPfad] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const [fehler, setFehler] = useState<string | null>(null);
+  const { laeuft, ausfuehren } = useAktion(setFehler);
 
   const uebernehmen = (s: ExternStatus) => { setSt(s); setPfad(s.pfad); };
   // `frisch` zaehlt hoch, sobald nebenan gesichert wurde — der Server hat dann
   // schon mitgespiegelt, und diese Anzeige holt sich den neuen Stand.
-  useEffect(() => { api<ExternStatus>("/extern").then(uebernehmen); }, [frisch]);
+  useEffect(() => {
+    api<ExternStatus>("/extern").then(uebernehmen).catch((e) => setFehler(fehlerSatz(e)));
+  }, [frisch]);
 
   function melde(e: ExternErgebnis) {
     uebernehmen(e.status);
+    if (e.fehler) return setFehler(e.fehler);
     setMsg(
       e.ok
         ? e.kopiert > 0
           ? `${e.kopiert} Sicherung${e.kopiert === 1 ? "" : "en"} kopiert`
           : "war bereits aktuell"
-        : e.fehler ?? (e.uebersprungen ? "kein Ziel eingerichtet" : "nicht möglich")
+        : "kein Ziel eingerichtet"
     );
     setTimeout(() => setMsg(null), 5000);
   }
 
   async function lauf(was: "speichern" | "sync") {
+    setFehler(null);
+    setMsg(null);
     setBusy(was === "speichern" ? "prüft Ziel…" : "spiegelt…");
-    try {
-      const e =
-        was === "speichern"
-          ? await api<ExternErgebnis>("/extern", { method: "PUT", body: JSON.stringify({ pfad }) })
-          : await api<ExternErgebnis>("/extern/sync", { method: "POST" });
-      melde(e);
-    } catch {
-      setMsg("Server nicht erreichbar");
-    } finally {
-      setBusy(null);
-    }
+    await ausfuehren(async () => melde(
+      was === "speichern"
+        ? await api<ExternErgebnis>("/extern", { method: "PUT", body: JSON.stringify({ pfad }) })
+        : await api<ExternErgebnis>("/extern/sync", { method: "POST" })
+    ));
+    setBusy(null);
   }
 
-  if (!st) return null;
+  const hinweis = fehler && <div className="form-error" role="alert"><Icon name="warnung" /> {fehler}</div>;
+  if (!st) return hinweis;
 
   const letzte = st.zuletzt ? wann(st.zuletzt) : null;
   // Achtung ist faellig, wenn das Laufwerk fehlt, etwas schiefging oder seit
@@ -137,14 +141,15 @@ function ExternPanel({ frisch }: { frisch: number }) {
           aria-label="Zielordner auf dem zweiten Laufwerk"
           spellCheck={false}
         />
-        <button className="btn ghost small" disabled={busy !== null || pfad.trim() === st.pfad} onClick={() => lauf("speichern")}>
+        <button className="btn ghost small" disabled={laeuft || pfad.trim() === st.pfad} onClick={() => lauf("speichern")}>
           Ziel speichern
         </button>
-        <button className="btn ghost small" disabled={busy !== null || !st.aktiv} onClick={() => lauf("sync")}>
+        <button className="btn ghost small" disabled={laeuft || !st.aktiv} onClick={() => lauf("sync")}>
           <Icon name="platte" /> Jetzt spiegeln
         </button>
         {(busy || msg) && <span className="backup-inline-msg">{busy ?? msg}</span>}
       </div>
+      {hinweis}
 
       <div className="extern-hinweis">
         {st.aktiv ? (
@@ -153,7 +158,7 @@ function ExternPanel({ frisch }: { frisch: number }) {
               ? `${st.anzahl} Stände dort · ${fmtSize(st.groesse)}`
               : "wird beim nächsten Start automatisch nachgeholt"}
             {" · "}Läuft bei jeder Sicherung mit, die letzten {st.behalten} bleiben liegen.
-            {st.fehler && st.erreichbar && ` · Letzter Fehler: ${st.fehler}`}
+            {st.fehler && st.erreichbar && !fehler && ` · Letzter Fehler: ${st.fehler}`}
           </>
         ) : (
           "Nicht eingerichtet — Datenbank, Tresor-Anhänge und alle Sicherungen liegen auf derselben Platte. Ein Ordner auf einem anderen Laufwerk genügt."
@@ -173,51 +178,90 @@ export function BackupsModal({ onClose }: { onClose: () => void }) {
   const confirm = useConfirm();
   const [list, setList] = useState<BackupInfo[] | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const [fehler, setFehler] = useState<string | null>(null);
+  const [tagesFehler, setTagesFehler] = useState<string | null>(null);
   const [frisch, setFrisch] = useState(0);
+  const { laeuft, ausfuehren } = useAktion((satz) => { setMsg(null); setFehler(satz); });
 
   const reload = () => api<BackupInfo[]>("/backups").then(setList);
-  useEffect(() => { reload(); }, []);
+  useEffect(() => {
+    reload().catch((e) => { setList([]); setFehler(fehlerSatz(e)); });
+    api<{ fehler: string | null }>("/backups/tagessicherung")
+      .then((d) => setTagesFehler(d.fehler))
+      .catch(() => { /* steht schon oben */ });
+  }, []);
 
-  async function backupNow() {
-    setMsg("sichert…");
-    await api("/backup", { method: "POST" });
-    await reload();
-    setFrisch((n) => n + 1); // der Server hat gerade auch extern gespiegelt
-    setMsg("Backup erstellt");
-    setTimeout(() => setMsg(null), 3000);
+  function backupNow() {
+    setFehler(null);
+    ausfuehren(async () => {
+      setMsg("sichert…");
+      await api("/backup", { method: "POST" });
+      setFrisch((n) => n + 1); // der Server hat gerade auch extern gespiegelt
+      await reload();
+      setTagesFehler(null);
+      setMsg("Backup erstellt");
+      setTimeout(() => setMsg(null), 3000);
+    });
   }
 
   async function restore(b: BackupInfo) {
     const ok = await confirm({
       title: "Backup wiederherstellen",
       message:
-        `„${b.name}" wiederherstellen? Der aktuelle Stand wird vorher automatisch gesichert. ` +
-        `Die Tresor-Anhänge werden auf den Stand dieser Sicherung zurückgesetzt${b.dateien > 0 ? ` (${b.dateien} Dateien)` : " (keine Dateien)"}. ` +
-        `Danach lädt CTRL·DECK neu.`,
+        `„${b.name}" wiederherstellen? Alle Daten und Anhänge gehen auf den Stand dieser Sicherung zurück` +
+        `${b.dateien > 0 ? ` (${b.dateien} ${b.dateien === 1 ? "Anhang" : "Anhänge"})` : " (keine Anhänge)"}. ` +
+        "Der aktuelle Stand wird vorher automatisch gesichert. " +
+        "Dein Anmeldepasswort bleibt, wie es ist. Beim Tresor gilt danach wieder das Master-Passwort von damals. " +
+        "Zum Schluss lädt CTRL·DECK neu.",
       confirmLabel: "Wiederherstellen",
       danger: true,
     });
     if (!ok) return;
-    await api("/backups/restore", { method: "POST", body: JSON.stringify({ name: b.name }) });
-    // Nach dem DB-Tausch alles frisch laden.
-    window.location.reload();
+    setFehler(null);
+    ausfuehren(async () => {
+      setMsg("stellt wieder her…");
+      const e = await api<{ safetyBackup: string; fehlendeAnhaenge: number }>(
+        "/backups/restore", { method: "POST", body: JSON.stringify({ name: b.name }) }
+      );
+      if (e.fehlendeAnhaenge > 0)
+        await confirm({
+          title: "Wiederhergestellt, aber nicht vollständig",
+          message:
+            `In dieser Sicherung ${e.fehlendeAnhaenge === 1 ? "fehlt 1 Anhang" : `fehlen ${e.fehlendeAnhaenge} Anhänge`}. ` +
+            `Der Stand von eben liegt als „${e.safetyBackup}" in der Liste und lässt sich genauso zurückholen.`,
+          confirmLabel: "Verstanden",
+        });
+      // Nach dem DB-Tausch alles frisch laden.
+      window.location.reload();
+    });
   }
 
   async function del(b: BackupInfo) {
     const ok = await confirm({ title: "Backup löschen", message: `„${b.name}" endgültig löschen?`, confirmLabel: "Löschen", danger: true });
     if (!ok) return;
-    await api(`/backups/${encodeURIComponent(b.name)}`, { method: "DELETE" });
-    await reload();
-    setFrisch((n) => n + 1);
+    setFehler(null);
+    ausfuehren(async () => {
+      try {
+        await api(`/backups/${encodeURIComponent(b.name)}`, { method: "DELETE" });
+      } finally {
+        await reload(); // auch wenn es sie schon nicht mehr gab
+      }
+    });
   }
 
   return (
     <Modal title="Backups verwalten" onClose={onClose}>
       <div className="backup-toolbar">
-        <button className="btn" onClick={backupNow}><Icon name="backup" /> Jetzt sichern</button>
+        <button className="btn" disabled={laeuft} onClick={backupNow}><Icon name="backup" /> Jetzt sichern</button>
         {msg && <span className="backup-inline-msg">{msg}</span>}
         <span className="filter-count">Automatisch täglich beim Start · die letzten 14 werden behalten</span>
       </div>
+
+      {(fehler ?? tagesFehler) && (
+        <div className="form-error" role="alert" style={{ marginBottom: 16 }}>
+          <Icon name="warnung" /> {fehler ?? `Automatische Sicherung beim letzten Start: ${tagesFehler}`}
+        </div>
+      )}
 
       <ExternPanel frisch={frisch} />
 
@@ -241,8 +285,8 @@ export function BackupsModal({ onClose }: { onClose: () => void }) {
                 )}
               </div>
               <div className="backup-actions">
-                <button className="btn ghost small" onClick={() => restore(b)}>Wiederherstellen</button>
-                <button className="icon-btn danger" title="Löschen" onClick={() => del(b)}><Icon name="loeschen" /></button>
+                <button className="btn ghost small" disabled={laeuft} onClick={() => restore(b)}>Wiederherstellen</button>
+                <button className="icon-btn danger" title="Löschen" disabled={laeuft} onClick={() => del(b)}><Icon name="loeschen" /></button>
               </div>
             </div>
           );

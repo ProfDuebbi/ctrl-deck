@@ -194,14 +194,18 @@ export function monatsReihe(von: string, bis: string): string[] {
   const ende = bis.slice(0, 7);
   const out: string[] = [];
   // Harte Obergrenze, damit ein krummes Startdatum keine Endlosschleife baut.
-  for (let i = 0; i < 1500; i++) {
-    const p = `${j}-${String(m).padStart(2, "0")}`;
+  for (let i = 0; i < 2500; i++) {
+    // Vierstellig, sonst vergleicht sich „26-12" als Text mit „2026-12".
+    const p = `${String(j).padStart(4, "0")}-${String(m).padStart(2, "0")}`;
     if (p > ende) break;
     out.push(p);
     if (++m > 12) { m = 1; j++; }
   }
   return out;
 }
+
+/** Davor ist ein Datum ein Tippfehler, kein Anfang (siehe `istDatum`). */
+const FRUEHESTENS = "1900-01-01";
 
 /**
  * Summiert `wert` je Monat und fuellt fehlende Monate mit 0.
@@ -227,14 +231,18 @@ export async function jeMonat(
   );
   const gefunden = new Map(rows.map((r) => [r.monat, r.y ?? 0]));
   // Bei „alles" faengt das Fenster im Jahr 1 an — dann beginnt die Achse beim
-  // ersten echten Wert statt bei zweitausend leeren Monaten.
-  const start = von < "1900-01-01" ? (rows.map((r) => r.monat).sort()[0] ?? bis.slice(0, 7)) : von;
+  // ersten echten Wert statt bei zweitausend leeren Monaten. Aeltere Bestaende
+  // enthalten Tippfehler wie das Jahr 0026; die geben keinen Anfang ab.
+  const echte = rows.map((r) => r.monat).filter((monat) => monat >= FRUEHESTENS).sort();
+  const start = von < FRUEHESTENS ? (echte[0] ?? bis.slice(0, 7)) : von;
   return monatsReihe(start, bis).map((monat) => ({ x: monat, y: gefunden.get(monat) ?? 0 }));
 }
 
-/** Kleinstes Datum aus einer Spalte, oder null bei leerer Tabelle. */
+/** Kleinstes glaubhaftes Datum aus einer Spalte, oder null bei leerer Tabelle. */
 export async function fruehestes(tabelle: string, ausdruck: string): Promise<string | null> {
-  const r = await db.eine<{ d: string | null }>(`SELECT MIN(${ausdruck}) AS d FROM ${tabelle}`);
+  const r = await db.eine<{ d: string | null }>(
+    `SELECT MIN(${ausdruck}) AS d FROM ${tabelle} WHERE ${ausdruck} >= ?`, FRUEHESTENS
+  );
   return r?.d ?? null;
 }
 

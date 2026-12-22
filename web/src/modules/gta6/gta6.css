@@ -313,6 +313,8 @@
   font-size: clamp(30px, 5vw, 56px);
   font-weight: 700;
   line-height: 1;
+  /* Der Verlauf fuellt nur den Kasten; ohne Luft unten fehlt dem g in „Tagen" der Bogen. */
+  padding-bottom: 0.18em;
   letter-spacing: -0.02em;
   background: linear-gradient(100deg, var(--gta-cyan) 0%, var(--gta-magenta) 52%, var(--gta-amber) 100%);
   -webkit-background-clip: text;

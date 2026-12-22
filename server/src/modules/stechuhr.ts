@@ -1,7 +1,9 @@
 import { machRouter } from "../route.js";
 import { db, getSetting, setSetting, type Wert } from "../db.js";
+import { datumPflicht, EingabeFehler } from "../eingabe.js";
+import { mussTreffen, textOderNull, uhrzeitOderNull, zahlOderNull, zahlPflicht } from "./angaben.js";
 import {
-  fruehestes, jeMonat, tageZaehlen,
+  fruehestes, jeMonat, monatsReihe, tageZaehlen,
   type Diagramm, type ProfilBeitrag, type ProfilZahl,
   type ServerModule, type Treffer,
 } from "./index.js";
@@ -45,12 +47,19 @@ const localDate = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pa
 const localTime = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 const now = () => new Date().toISOString();
 
-/** Montag (00:00) der Woche, in der `d` liegt — als YYYY-MM-DD. */
-function mondayOf(d: Date): string {
+/**
+ * Montag und Sonntag der Woche, in der `d` liegt — als YYYY-MM-DD.
+ *
+ * Beide Enden: Mit „ab Montag" allein zaehlte ein Eintrag von naechster Woche
+ * zu dieser, und die Kachel zeigte mehr als die Wochenansicht.
+ */
+function wocheVon(d: Date): [string, string] {
   const x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
   const day = (x.getDay() + 6) % 7; // Mo=0 … So=6
   x.setDate(x.getDate() - day);
-  return localDate(x);
+  const montag = localDate(x);
+  x.setDate(x.getDate() + 6);
+  return [montag, localDate(x)];
 }
 
 const RUNNING_KEY = "stechuhr_running_since"; // Epoch-ms als String, oder leer
@@ -66,6 +75,20 @@ const runningProject = async (): Promise<number | null> => {
 // Alteintraege einem konkreten Projekt zuordnete. Beides entfernt — eine
 // frische Installation beginnt bei null. Bestehende Eintraege bleiben.
 
+/**
+ * Die Projekt-ID aus der Eingabe, oder null fuer „ohne Projekt".
+ *
+ * Ein unbekanntes Projekt ist ein Fehler: Die Zeit zaehlte sonst weder zu
+ * einem Projekt noch zu „ohne Projekt" und fehlte in der Auswertung.
+ */
+async function projektOderNull(wert: unknown): Promise<number | null> {
+  const id = zahlOderNull(wert, "Projekt", { von: 0, ganz: true });
+  if (!id) return null;
+  if (!(await db.eine("SELECT id FROM projects WHERE id = ?", id)))
+    throw new EingabeFehler("Dieses Projekt gibt es nicht mehr. Bitte ein anderes wählen.");
+  return id;
+}
+
 // --- Router ---------------------------------------------------------------
 
 const router = machRouter();
@@ -75,11 +98,10 @@ const router = machRouter();
 /** Projektliste, jeweils mit Gesamtzeit und Zeit der laufenden Woche. */
 router.get("/projects", async (req, res) => {
   const mitArchiv = req.query.archiviert === "1";
-  const monday = mondayOf(new Date());
   const rows = await db.alle(
     `SELECT p.id, p.name, p.farbe, p.archiviert,
             COALESCE(SUM(t.minuten), 0)                                   AS gesamtMin,
-            COALESCE(SUM(CASE WHEN t.datum >= ? THEN t.minuten END), 0)   AS wocheMin,
+            COALESCE(SUM(CASE WHEN t.datum BETWEEN ? AND ? THEN t.minuten END), 0) AS wocheMin,
             MAX(t.datum)                                                  AS zuletzt,
             COUNT(t.id)                                                   AS eintraege
        FROM projects p
@@ -87,14 +109,14 @@ router.get("/projects", async (req, res) => {
       ${mitArchiv ? "" : "WHERE p.archiviert = 0"}
       GROUP BY p.id
       ORDER BY p.archiviert, gesamtMin DESC, p.name`,
-    monday
+    ...wocheVon(new Date())
   );
   res.json(rows);
 });
 
 router.post("/projects", async (req, res) => {
   const name = String(req.body?.name ?? "").trim();
-  if (!name) return res.status(400).json({ error: "Name fehlt" });
+  if (!name) return res.status(400).json({ error: "Bitte einen Namen angeben." });
   // Pruefen und Anlegen gehoeren in eine Klammer, sonst laufen zwei gleiche
   // Namen aneinander vorbei — die UNIQUE-Spalte faenge das zwar ab, aber mit
   // einem rohen Datenbankfehler statt der Meldung von unten.
@@ -105,27 +127,28 @@ router.post("/projects", async (req, res) => {
       name, String(req.body?.farbe ?? "blue"), now()
     );
   });
-  if (!ergebnis) return res.status(409).json({ error: "Projekt existiert bereits" });
+  if (!ergebnis) return res.status(409).json({ error: "Ein Projekt mit diesem Namen gibt es schon." });
   res.json({ id: ergebnis.id, name });
 });
 
 router.put("/projects/:id", async (req, res) => {
   const b = req.body ?? {};
   const name = String(b.name ?? "").trim();
-  if (!name) return res.status(400).json({ error: "Name fehlt" });
+  if (!name) return res.status(400).json({ error: "Bitte einen Namen angeben." });
   const ok = await db.transaktion(async () => {
     if (await db.eine("SELECT id FROM projects WHERE name = ? AND id <> ?", name, req.params.id))
       return false;
-    await db.schreibe(
+    const { zeilen } = await db.schreibe(
       "UPDATE projects SET name = ?, farbe = ?, archiviert = ? WHERE id = ?",
       name,
       String(b.farbe ?? "blue"),
       b.archiviert ? 1 : 0,
       req.params.id
     );
+    mussTreffen(zeilen, "Dieses Projekt gibt es nicht mehr.");
     return true;
   });
-  if (!ok) return res.status(409).json({ error: "Projekt existiert bereits" });
+  if (!ok) return res.status(409).json({ error: "Ein Projekt mit diesem Namen gibt es schon." });
   res.json({ ok: true });
 });
 
@@ -133,7 +156,8 @@ router.put("/projects/:id", async (req, res) => {
 router.delete("/projects/:id", async (req, res) => {
   await db.transaktion(async () => {
     await db.schreibe("UPDATE time_entries SET projekt_id = NULL WHERE projekt_id = ?", req.params.id);
-    await db.schreibe("DELETE FROM projects WHERE id = ?", req.params.id);
+    const { zeilen } = await db.schreibe("DELETE FROM projects WHERE id = ?", req.params.id);
+    mussTreffen(zeilen, "Dieses Projekt gibt es nicht mehr.");
     if ((await runningProject()) === Number(req.params.id))
       await setSetting(RUNNING_PROJECT_KEY, "");
   });
@@ -157,7 +181,7 @@ router.get("/status", async (_req, res) => {
 
 // Einstempeln — optional direkt auf ein Projekt
 router.post("/punch/in", async (req, res) => {
-  const projektId = Number(req.body?.projektId) || null;
+  const projektId = await projektOderNull(req.body?.projektId);
   // „Laeuft schon?" und „dann starte ich jetzt" muessen zusammengehoeren: Sonst
   // koennten zwei schnelle Klicks beide ein leeres Feld sehen, und der zweite
   // ueberschriebe den Startzeitpunkt des ersten — die erste Zeit waere weg.
@@ -167,7 +191,7 @@ router.post("/punch/in", async (req, res) => {
     await setSetting(RUNNING_PROJECT_KEY, projektId ? String(projektId) : "");
     return true;
   });
-  if (!gestartet) return res.status(409).json({ error: "läuft bereits" });
+  if (!gestartet) return res.status(409).json({ error: "Die Uhr läuft bereits." });
   res.json({ running: true, since: Date.now(), projektId });
 });
 
@@ -196,14 +220,14 @@ async function stopRunning(): Promise<{ id: number; minuten: number; projektId: 
 // Ausstempeln -> erzeugt einen Eintrag
 router.post("/punch/out", async (_req, res) => {
   const r = await db.transaktion(stopRunning);
-  if (!r) return res.status(409).json({ error: "nicht eingestempelt" });
+  if (!r) return res.status(409).json({ error: "Die Uhr läuft gerade nicht." });
   res.json(r);
 });
 
 // Projektwechsel: laufenden Lauf wegschreiben und sofort neu starten.
 router.post("/punch/switch", async (req, res) => {
-  const projektId = Number(req.body?.projektId) || null;
-  if (!projektId) return res.status(400).json({ error: "projektId fehlt" });
+  const projektId = await projektOderNull(req.body?.projektId);
+  if (!projektId) return res.status(400).json({ error: "Bitte ein Projekt wählen." });
   const vorher = await db.transaktion(async () => {
     const alt = await stopRunning();
     await setSetting(RUNNING_KEY, String(Date.now()));
@@ -256,53 +280,61 @@ router.get("/stats", async (req, res) => {
 /** Zeitverlauf eines Projekts, auf Monate gebuendelt (fuer die Balken). */
 router.get("/verlauf", async (req, res) => {
   const projektId = Number(req.query.projektId) || null;
-  const rows = await db.alle(
+  const rows = await db.alle<{ monat: string; minuten: number }>(
     `SELECT substr(datum, 1, 7) AS monat, COALESCE(SUM(minuten), 0) AS minuten
        FROM time_entries
-      ${projektId ? "WHERE projekt_id = ?" : ""}
+      WHERE datum >= '1900-01-01' ${projektId ? "AND projekt_id = ?" : ""}
       GROUP BY monat ORDER BY monat`,
     ...(projektId ? [projektId] : [])
   );
-  res.json(rows);
+  if (rows.length === 0) return res.json([]);
+  // Ein Monat ohne Eintrag bekommt eine leere Saeule. Ohne sie standen Maerz
+  // und August nebeneinander, als laege nichts dazwischen.
+  const jeMonatMin = new Map(rows.map((r) => [r.monat, r.minuten]));
+  res.json(
+    monatsReihe(rows[0].monat, rows[rows.length - 1].monat)
+      .map((monat) => ({ monat, minuten: jeMonatMin.get(monat) ?? 0 }))
+  );
 });
+
+/** Die Felder eines Zeiteintrags, geprueft. */
+const liesEintrag = async (b: any) => [
+  datumPflicht(b?.datum),
+  uhrzeitOderNull(b?.start, "Von"),
+  uhrzeitOderNull(b?.ende, "Bis"),
+  Math.max(1, Math.round(zahlPflicht(b?.minuten, "Dauer", { von: 0.5 }))),
+  textOderNull(b?.notiz, "Notiz"),
+  await projektOderNull(b?.projektId),
+];
 
 // Manueller Eintrag
 router.post("/entries", async (req, res) => {
-  const b = req.body ?? {};
-  if (!b.datum) return res.status(400).json({ error: "datum fehlt" });
-  const minuten = Number(b.minuten);
-  if (!Number.isFinite(minuten) || minuten <= 0)
-    return res.status(400).json({ error: "ungültige Dauer" });
   const info = await db.schreibe(
     `INSERT INTO time_entries (datum, start, ende, minuten, quelle, notiz, projekt_id, created_at)
      VALUES (?, ?, ?, ?, 'manuell', ?, ?, ?)`,
-    b.datum, b.start || null, b.ende || null, Math.round(minuten),
-    b.notiz || null, Number(b.projektId) || null, now()
+    ...(await liesEintrag(req.body)), now()
   );
   res.json({ id: info.id });
 });
 
 router.put("/entries/:id", async (req, res) => {
-  const b = req.body ?? {};
-  const minuten = Math.max(1, Math.round(Number(b.minuten) || 0));
-  await db.schreibe(
+  const { zeilen } = await db.schreibe(
     `UPDATE time_entries SET datum=?, start=?, ende=?, minuten=?, notiz=?, projekt_id=? WHERE id=?`,
-    b.datum, b.start || null, b.ende || null, minuten,
-    b.notiz || null, Number(b.projektId) || null, req.params.id
+    ...(await liesEintrag(req.body)), req.params.id
   );
+  mussTreffen(zeilen);
   res.json({ ok: true });
 });
 
 router.delete("/entries/:id", async (req, res) => {
-  await db.schreibe("DELETE FROM time_entries WHERE id=?", req.params.id);
+  mussTreffen((await db.schreibe("DELETE FROM time_entries WHERE id=?", req.params.id)).zeilen);
   res.json({ ok: true });
 });
 
 // Kurz-Statistik fuer die Kachel
 router.get("/summary", async (_req, res) => {
-  const monday = mondayOf(new Date());
   const week = (await db.eine<{ m: number }>(
-    "SELECT COALESCE(SUM(minuten),0) m FROM time_entries WHERE datum >= ?", monday
+    "SELECT COALESCE(SUM(minuten),0) m FROM time_entries WHERE datum BETWEEN ? AND ?", ...wocheVon(new Date())
   ))!;
   const today = (await db.eine<{ m: number }>(
     "SELECT COALESCE(SUM(minuten),0) m FROM time_entries WHERE datum = ?", localDate(new Date())
@@ -381,7 +413,7 @@ async function profil(von: string, bis: string): Promise<ProfilBeitrag> {
     (await db.eine<{ m: number }>(sql, ...args))!.m;
 
   const heute = new Date();
-  const woche = await summe("SELECT COALESCE(SUM(minuten),0) AS m FROM time_entries WHERE datum >= ?", mondayOf(heute));
+  const woche = await summe("SELECT COALESCE(SUM(minuten),0) AS m FROM time_entries WHERE datum BETWEEN ? AND ?", ...wocheVon(heute));
   const monat = await summe(
     "SELECT COALESCE(SUM(minuten),0) AS m FROM time_entries WHERE substr(datum,1,7) = ?",
     localDate(heute).slice(0, 7)

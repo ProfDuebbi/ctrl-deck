@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { db } from "../db.js";
-import type { Wert } from "./schnittstelle.js";
+import { EingabeFehler } from "../eingabe.js";
+import type { Treiber, Wert } from "./schnittstelle.js";
 
 /*
  * Sichern und Wiederherstellen OHNE Dateikopie.
@@ -30,7 +31,7 @@ import type { Wert } from "./schnittstelle.js";
  */
 
 /** Aufbau der Exportdatei. `v` faengt spaetere Formatwechsel ab. */
-interface Export {
+export interface Export {
   v: 1;
   erstellt: string;
   /** Nur zur Information beim Hineinsehen. */
@@ -61,9 +62,9 @@ function ausJson(wert: unknown): Wert {
 }
 
 /** Alle eigenen Tabellen. Die internen `sqlite_*` gehen niemanden etwas an. */
-async function tabellen(): Promise<string[]> {
-  const rows = await db.alle<{ name: string }>(
-    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+async function tabellen(t: Pick<Treiber, "alle">): Promise<string[]> {
+  const rows = await t.alle<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name", []
   );
   return rows.map((r) => r.name);
 }
@@ -77,11 +78,11 @@ async function tabellen(): Promise<string[]> {
  * Leeren geht es genau andersherum, deshalb wird dieselbe Liste dort rueckwaerts
  * durchlaufen.
  */
-async function nachAbhaengigkeit(namen: string[]): Promise<string[]> {
+async function nachAbhaengigkeit(t: Pick<Treiber, "alle">, namen: string[]): Promise<string[]> {
   const zeigtAuf = new Map<string, string[]>();
   for (const name of namen) {
-    const fks = await db.alle<{ table: string }>(`PRAGMA foreign_key_list("${name}")`);
-    zeigtAuf.set(name, fks.map((f) => f.table).filter((t) => namen.includes(t) && t !== name));
+    const fks = await t.alle<{ table: string }>(`PRAGMA foreign_key_list("${name}")`, []);
+    zeigtAuf.set(name, fks.map((f) => f.table).filter((z) => namen.includes(z) && z !== name));
   }
   const fertig: string[] = [];
   const gesehen = new Set<string>();
@@ -107,7 +108,8 @@ async function nachAbhaengigkeit(namen: string[]): Promise<string[]> {
 export async function exportiere(zielJson: string, anhangZiel: string): Promise<string> {
   const { ANHANG_BESTAENDE } = await import("../paths.js");
   const anhangTabellen = new Set<string>(ANHANG_BESTAENDE.map((b) => b.tabelle));
-  const namen = await nachAbhaengigkeit(await tabellen());
+  const quelle = { alle: <T>(sql: string) => db.alle<T>(sql) };
+  const namen = await nachAbhaengigkeit(quelle, await tabellen(quelle));
   const vorhandeneTabellen = new Set(namen);
 
   const stand: Export = {
@@ -160,82 +162,88 @@ export async function exportiere(zielJson: string, anhangZiel: string): Promise<
 }
 
 /**
- * Spielt einen Export zurueck. ERSETZT den gesamten Bestand.
+ * Liest einen Export und prueft, ob er einer ist.
+ *
+ * Laeuft, bevor irgendetwas angefasst wird. Ein leerer, aber formal gueltiger
+ * Export ging frueher durch und nahm die Anhaenge mit.
+ */
+export function leseExport(datei: string): Export {
+  let stand: Export | null = null;
+  try { stand = JSON.parse(fs.readFileSync(datei, "utf8")); } catch { /* gleich unten */ }
+  const lesbar = stand?.v === 1 && Array.isArray(stand.tabellen) &&
+    stand.tabellen.every((t) => typeof t?.name === "string" && Array.isArray(t.zeilen));
+  if (!lesbar || !["settings", "konto"].every((n) => stand!.tabellen.some((t) => t.name === n)))
+    throw new EingabeFehler("Diese Datei ist beschädigt oder keine Sicherung von CTRL·DECK. Es wurde nichts verändert.");
+  return stand!;
+}
+
+/**
+ * Was beim Zurueckspielen NICHT aus der Sicherung kommt: das Anmeldepasswort
+ * und wer gerade angemeldet ist. Sonst gaelte ploetzlich wieder ein altes
+ * Passwort, das man vielleicht gerade deshalb gewechselt hat.
+ */
+export const BLEIBT = ["konto", "sitzungen"];
+
+/** Einstellungen, die zu diesem Rechner gehoeren: das zweite Laufwerk. */
+export const RECHNER_EINSTELLUNGEN = "key LIKE 'backup!_extern!_%' ESCAPE '!'";
+
+/**
+ * Spielt einen Export in `t` ein. ERSETZT den gesamten Bestand bis auf das
+ * Konto (siehe `BLEIBT`).
  *
  * Der Aufrufer sichert vorher — hier wird nicht mehr gefragt. Alles laeuft in
  * EINER Klammer: Ein Abbruch mittendrin liesse sonst eine halb geleerte
  * Datenbank zurueck, und das waere schlimmer als jeder Fehler davor.
+ *
+ * `anhaenge` ist der Ordner der Sicherung, wenn die Anhaenge in die Datenbank
+ * gehoeren (angeschlossene Datenbank). Liegen sie als Dateien auf der Platte,
+ * kuemmert sich der Aufrufer darum und uebergibt `null`.
  */
-export async function spieleEin(quelleJson: string, anhangQuelle: string): Promise<void> {
-  const roh = JSON.parse(fs.readFileSync(quelleJson, "utf8")) as Export;
-  if (roh?.v !== 1 || !Array.isArray(roh.tabellen))
-    throw new Error("Das ist keine lesbare CTRL·DECK-Sicherung.");
+export async function spieleEin(t: Treiber, stand: Export, anhaenge: string | null): Promise<void> {
+  // Auch Tabellen, die die Sicherung nicht kennt, werden geleert: Sie zeigten
+  // sonst den Stand von heute neben lauter alten. Umgekehrt ist eine Tabelle,
+  // die es hier nicht mehr gibt, kein Grund zu scheitern.
+  const namen = (await nachAbhaengigkeit(t, await tabellen(t))).filter((n) => !BLEIBT.includes(n));
+  const zeilen = new Map(stand.tabellen.map((x) => [x.name, x.zeilen]));
 
-  // Nur Tabellen anfassen, die es hier auch gibt. Eine Sicherung aus einer
-  // aelteren Fassung kennt vielleicht ein Modul nicht mehr — das ist kein
-  // Grund, das Zurueckspielen scheitern zu lassen.
-  const vorhanden = new Set(await tabellen());
-  const zuSchreiben = roh.tabellen.filter((t) => vorhanden.has(t.name));
-
-  await db.transaktion(async () => {
+  await t.transaktion(async () => {
+    const rechner = await t.alle<{ key: string; value: string }>(
+      `SELECT key, value FROM settings WHERE ${RECHNER_EINSTELLUNGEN}`, []);
     // Rueckwaerts leeren: erst die Kinder, dann die Eltern.
-    for (const t of [...zuSchreiben].reverse()) {
-      await db.schreibe(`DELETE FROM "${t.name}"`);
-    }
+    for (const name of [...namen].reverse()) await t.schreibe(`DELETE FROM "${name}"`, []);
     // Vorwaerts fuellen.
-    for (const t of zuSchreiben) {
-      for (const zeile of t.zeilen) {
+    for (const name of namen) {
+      for (const zeile of zeilen.get(name) ?? []) {
         const spalten = Object.keys(zeile);
         if (spalten.length === 0) continue;
-        await db.schreibe(
-          `INSERT INTO "${t.name}" (${spalten.map((s) => `"${s}"`).join(", ")})
+        await t.schreibe(
+          `INSERT INTO "${name}" (${spalten.map((s) => `"${s}"`).join(", ")})
            VALUES (${spalten.map(() => "?").join(", ")})`,
-          ...spalten.map((s) => ausJson(zeile[s]))
+          spalten.map((s) => ausJson(zeile[s]))
         );
       }
     }
+    if (rechner.length) await t.schreibe(`DELETE FROM settings WHERE ${RECHNER_EINSTELLUNGEN}`, []);
+    for (const r of rechner) await t.schreibe("INSERT INTO settings (key, value) VALUES (?, ?)", [r.key, r.value]);
+    // In derselben Klammer: Scheitert ein Anhang, bleibt alles beim Alten.
+    if (anhaenge) await spieleAnhaengeEin(t, anhaenge, namen);
   });
-
-  await spieleAnhaengeEin(anhangQuelle);
 }
 
-/**
- * Anhaenge aus dem Ordner der Sicherung zurueckholen — dorthin, wo sie in
- * DIESER Installation hingehoeren.
- *
- * Das ist die Stelle, die einen Umzug moeglich macht: Ein Export aus der
- * lokalen Datei landet in einer angeschlossenen Datenbank in der Spalte, und
- * umgekehrt wieder als Datei auf der Platte. Der Export selbst weiss davon
- * nichts und muss es auch nicht.
- */
-async function spieleAnhaengeEin(ordner: string): Promise<void> {
+/** Die Anhaenge aus dem Ordner der Sicherung in die Spalte `inhalt` schreiben. */
+async function spieleAnhaengeEin(t: Treiber, ordner: string, namen: string[]): Promise<void> {
   const { ANHANG_BESTAENDE } = await import("../paths.js");
-  const { sicherungMoeglich, anhangQuelle } = await import("../db.js");
-  const alsDatei = sicherungMoeglich();
-  const vorhanden = new Set(await tabellen());
-
+  const { anhangQuelle } = await import("../db.js");
   for (const bestand of ANHANG_BESTAENDE) {
-    // Der Anhang-Bestand gehoert zum wiederhergestellten Stand — was hier
-    // liegt und dort nicht vorkommt, hat keinen Eintrag mehr, der darauf zeigt.
-    if (alsDatei) {
-      fs.rmSync(bestand.dir, { recursive: true, force: true });
-      fs.mkdirSync(bestand.dir, { recursive: true });
-    }
     const von = anhangQuelle(ordner, bestand.name);
-    if (!von) continue;
-
+    if (!von || !namen.includes(bestand.tabelle)) continue;
     for (const name of fs.readdirSync(von)) {
       const treffer = /^(\d+)\.bin$/.exec(name);
       if (!treffer) continue;
-      const daten = fs.readFileSync(path.join(von, name));
-      if (alsDatei) {
-        fs.writeFileSync(path.join(bestand.dir, name), daten);
-      } else if (vorhanden.has(bestand.tabelle)) {
-        await db.schreibe(
-          `UPDATE "${bestand.tabelle}" SET inhalt = ? WHERE id = ?`,
-          new Uint8Array(daten), Number(treffer[1])
-        );
-      }
+      await t.schreibe(
+        `UPDATE "${bestand.tabelle}" SET inhalt = ? WHERE id = ?`,
+        [new Uint8Array(fs.readFileSync(path.join(von, name))), Number(treffer[1])]
+      );
     }
   }
 }

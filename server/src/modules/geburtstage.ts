@@ -1,5 +1,7 @@
 import { machRouter } from "../route.js";
 import { db } from "../db.js";
+import { EingabeFehler } from "../eingabe.js";
+import { mussTreffen, textOderNull, textPflicht, zahlOderNull, zahlPflicht } from "./angaben.js";
 import type { ProfilBeitrag, ProfilZahl, ServerModule, Termin, Treffer } from "./index.js";
 
 // --- Schema ---------------------------------------------------------------
@@ -75,38 +77,54 @@ router.get("/naechste", async (req, res) => {
   res.json({ anzahl: rows.length, naechste });
 });
 
+/** Laenge der Monate. Der 29.02. gilt, das Jahr ist oft nicht bekannt. */
+const TAGE_JE_MONAT = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+/** Die Felder eines Eintrags, geprueft. */
+function liesGeburtstag(b: any) {
+  const name = textPflicht(b?.name, "Name");
+  const monat = zahlPflicht(b?.monat, "Monat", { von: 1, bis: 12, ganz: true });
+  const tag = zahlPflicht(b?.tag, "Tag", { von: 1, bis: 31, ganz: true });
+  // Ohne diese Zeile stand der 31. Februar im Kalender und rutschte still auf
+  // den 3. Maerz.
+  if (tag > TAGE_JE_MONAT[monat - 1]) throw new EingabeFehler("Diesen Tag gibt es in dem Monat nicht.");
+
+  const diesesJahr = new Date().getFullYear();
+  const jahreszahl = (wert: unknown, feld: string) => {
+    const jahr = zahlOderNull(wert, feld, { ganz: true });
+    if (jahr === null) return null;
+    if (jahr < 1000) throw new EingabeFehler(`${feld}: Bitte das Jahr vierstellig angeben.`);
+    if (jahr > diesesJahr) throw new EingabeFehler(`${feld}: Das Jahr liegt in der Zukunft.`);
+    return jahr;
+  };
+  const jahr = jahreszahl(b?.jahr, "Geburtsjahr");
+  const verstorben = jahreszahl(b?.verstorben, "Todesjahr");
+  if (jahr !== null && tag === 29 && monat === 2 && new Date(jahr, 1, 29).getMonth() !== 1)
+    throw new EingabeFehler(`Im Jahr ${jahr} gab es keinen 29. Februar.`);
+  if (jahr !== null && verstorben !== null && verstorben < jahr)
+    throw new EingabeFehler("Das Todesjahr liegt vor dem Geburtsjahr.");
+  return [name, tag, monat, jahr, verstorben, textOderNull(b?.notiz, "Notiz")];
+}
+
 router.post("/", async (req, res) => {
-  const b = req.body ?? {};
-  const name = String(b.name ?? "").trim();
-  const tag = Number(b.tag);
-  const monat = Number(b.monat);
-  if (!name) return res.status(400).json({ error: "Name fehlt" });
-  if (!(tag >= 1 && tag <= 31)) return res.status(400).json({ error: "ungültiger Tag" });
-  if (!(monat >= 1 && monat <= 12)) return res.status(400).json({ error: "ungültiger Monat" });
   const info = await db.schreibe(
     "INSERT INTO geburtstage (name, tag, monat, jahr, verstorben, notiz, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    name, tag, monat, Number(b.jahr) || null, Number(b.verstorben) || null, b.notiz || null, now()
+    ...liesGeburtstag(req.body), now()
   );
   res.json({ id: info.id });
 });
 
 router.put("/:id", async (req, res) => {
-  const b = req.body ?? {};
-  const name = String(b.name ?? "").trim();
-  const tag = Number(b.tag);
-  const monat = Number(b.monat);
-  if (!name) return res.status(400).json({ error: "Name fehlt" });
-  if (!(tag >= 1 && tag <= 31)) return res.status(400).json({ error: "ungültiger Tag" });
-  if (!(monat >= 1 && monat <= 12)) return res.status(400).json({ error: "ungültiger Monat" });
-  await db.schreibe(
+  const { zeilen } = await db.schreibe(
     "UPDATE geburtstage SET name=?, tag=?, monat=?, jahr=?, verstorben=?, notiz=? WHERE id=?",
-    name, tag, monat, Number(b.jahr) || null, Number(b.verstorben) || null, b.notiz || null, req.params.id
+    ...liesGeburtstag(req.body), req.params.id
   );
+  mussTreffen(zeilen);
   res.json({ ok: true });
 });
 
 router.delete("/:id", async (req, res) => {
-  await db.schreibe("DELETE FROM geburtstage WHERE id=?", req.params.id);
+  mussTreffen((await db.schreibe("DELETE FROM geburtstage WHERE id=?", req.params.id)).zeilen);
   res.json({ ok: true });
 });
 

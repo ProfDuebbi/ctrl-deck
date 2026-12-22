@@ -1,9 +1,16 @@
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useAktion } from "../../core/aktion";
 import { Icon } from "../../core/Icon";
 import { Modal } from "../../core/ui";
-import { entschluesseln, schluesselAusText, wiederherstellungsSchluessel } from "./crypto";
+import { wiederherstellungsSchluessel } from "./crypto";
+import { LadeFehler } from "./LadeFehler";
+import { aktualisiereStatus } from "./statusStore";
 import { entsperren } from "./vault";
-import { passwortAendern, tr, tresorEinrichten, tresorOeffnen, type TresorMeta } from "./api";
+import { FRIST_SEKUNDEN, kopiereFluechtig } from "./zwischenablage";
+import {
+  mitSchluesselOeffnen, passwortAendern, tr, tresorEinrichten, tresorOeffnen, verschluesseltesAnderswo,
+  type Anderswo, type TresorMeta,
+} from "./api";
 
 /**
  * Alles, was mit dem Schloss selbst zu tun hat: einrichten, entsperren,
@@ -31,9 +38,10 @@ export function SchluesselAnzeige({
 
   async function kopieren() {
     try {
-      await navigator.clipboard.writeText(schluessel);
+      // Dieser Schluessel oeffnet alles. Er darf erst recht nicht liegen bleiben.
+      await kopiereFluechtig(schluessel);
       setKopiert(true);
-      setTimeout(() => setKopiert(false), 2500);
+      setTimeout(() => setKopiert(false), 4000);
     } catch {
       setKopiert(false);
     }
@@ -59,7 +67,7 @@ export function SchluesselAnzeige({
       )}
       <div className="modal-actions">
         <button className="btn ghost" onClick={kopieren}>
-          <Icon name="kopieren" /> {kopiert ? "Kopiert" : "In die Zwischenablage"}
+          <Icon name="kopieren" /> {kopiert ? `Kopiert · wird in ${FRIST_SEKUNDEN} s geleert` : "In die Zwischenablage"}
         </button>
         <button className="btn" onClick={onSchliessen} disabled={!verstanden}>
           Fertig
@@ -75,8 +83,8 @@ export function Einrichten({ onFertig }: { onFertig: (meta: TresorMeta) => void 
   const [pw, setPw] = useState("");
   const [pw2, setPw2] = useState("");
   const [fehler, setFehler] = useState<string | null>(null);
-  const [laeuft, setLaeuft] = useState(false);
-  const [recovery, setRecovery] = useState<string | null>(null);
+  const [fertig, setFertig] = useState<{ recovery: string; meta: TresorMeta } | null>(null);
+  const { laeuft, ausfuehren } = useAktion(setFehler);
 
   const g = guete(pw);
 
@@ -84,22 +92,12 @@ export function Einrichten({ onFertig }: { onFertig: (meta: TresorMeta) => void 
     e.preventDefault();
     if (pw.length < MIN_LAENGE) return setFehler(`Das Passwort braucht mindestens ${MIN_LAENGE} Zeichen.`);
     if (pw !== pw2) return setFehler("Die beiden Eingaben stimmen nicht überein.");
-    setLaeuft(true);
     setFehler(null);
-    try {
-      const dek = await tresorEinrichten(pw);
-      setRecovery(await wiederherstellungsSchluessel(dek));
+    await ausfuehren(async () => {
+      const { dek, meta } = await tresorEinrichten(pw);
+      setFertig({ recovery: await wiederherstellungsSchluessel(dek), meta });
       entsperren(dek);
-    } catch (err) {
-      setFehler(err instanceof Error ? err.message : "Der Tresor konnte nicht angelegt werden.");
-    } finally {
-      setLaeuft(false);
-    }
-  }
-
-  async function fertig() {
-    const { meta } = await tr.meta();
-    if (meta) onFertig(meta);
+    });
   }
 
   return (
@@ -147,85 +145,43 @@ export function Einrichten({ onFertig }: { onFertig: (meta: TresorMeta) => void 
         </p>
       </div>
 
-      {recovery && <SchluesselAnzeige schluessel={recovery} ersteinrichtung onSchliessen={fertig} />}
+      {fertig && (
+        <SchluesselAnzeige schluessel={fertig.recovery} ersteinrichtung onSchliessen={() => onFertig(fertig.meta)} />
+      )}
     </div>
   );
 }
 
 // --- Entsperren -----------------------------------------------------------
 
-/**
- * Prueft, ob ein Schluessel wirklich zu diesem Tresor gehoert. Beim Passwort
- * erledigt das die Pruefsumme beim Auswickeln; ein eingetippter
- * Wiederherstellungsschluessel dagegen ist erst einmal nur ein Haufen Bytes —
- * ohne diese Probe wuerde ein Tippfehler einen scheinbar leeren Tresor oeffnen.
- */
-async function passtZumTresor(key: CryptoKey): Promise<boolean> {
-  const liste = await tr.liste();
-  if (liste.length === 0) return true; // nichts da, woran man es merken koennte
-  try {
-    await entschluesseln(key, liste[0].titel);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function Entsperren({
-  meta, onZurueckgesetzt, onNotentsperrt,
-}: { meta: TresorMeta; onZurueckgesetzt: () => void; onNotentsperrt: () => void }) {
+  onZurueckgesetzt, onEntsperrt,
+}: { onZurueckgesetzt: () => void; onEntsperrt: (mitSchluessel: boolean) => void }) {
   const [pw, setPw] = useState("");
   const [fehler, setFehler] = useState<string | null>(null);
-  const [laeuft, setLaeuft] = useState(false);
+  const { laeuft, ausfuehren } = useAktion(setFehler);
   const [notausgang, setNotausgang] = useState(false);
   const [recovery, setRecovery] = useState("");
   const [reset, setReset] = useState(false);
-  const [resetWort, setResetWort] = useState("");
 
   async function oeffnen(e: React.FormEvent) {
     e.preventDefault();
-    setLaeuft(true);
     setFehler(null);
-    try {
-      entsperren(await tresorOeffnen(pw, meta));
-      setPw("");
-    } catch (err) {
-      // Beim Auswickeln wirft der Browser ohne Grundangabe — das ist genau
-      // richtig so, aber die Meldung muss ein Mensch verstehen.
-      setFehler(
-        err instanceof Error && err.message.startsWith("Verschlüsselung")
-          ? err.message
-          : "Das Passwort stimmt nicht."
-      );
-    } finally {
-      setLaeuft(false);
-    }
+    await ausfuehren(async () => {
+      const key = await tresorOeffnen(pw);
+      onEntsperrt(false);
+      entsperren(key);
+    });
   }
 
   async function mitSchluessel(e: React.FormEvent) {
     e.preventDefault();
-    setLaeuft(true);
     setFehler(null);
-    try {
-      const key = await schluesselAusText(recovery);
-      if (!(await passtZumTresor(key))) {
-        setFehler("Dieser Schlüssel gehört nicht zu diesem Tresor.");
-        return;
-      }
+    await ausfuehren(async () => {
+      const key = await mitSchluesselOeffnen(recovery);
+      onEntsperrt(true);
       entsperren(key);
-      setRecovery("");
-      onNotentsperrt();
-    } catch (err) {
-      setFehler(err instanceof Error ? err.message : "Der Schlüssel wurde nicht erkannt.");
-    } finally {
-      setLaeuft(false);
-    }
-  }
-
-  async function allesLoeschen() {
-    await tr.zuruecksetzen();
-    setReset(false);
-    onZurueckgesetzt();
+    });
   }
 
   return (
@@ -282,32 +238,90 @@ export function Entsperren({
         </div>
       </div>
 
-      {reset && (
-        <Modal title="Tresor zurücksetzen" onClose={() => setReset(false)}>
-          <p className="modal-msg">
-            Damit werden alle Einträge und Anhänge gelöscht. Ohne Passwort oder
-            Wiederherstellungsschlüssel lassen sie sich nicht mehr entschlüsseln — es bleibt also
-            nichts Brauchbares zurück. Wiederherstellen kann man das nur noch aus einer Sicherung
-            im Backup-Bereich.
-          </p>
-          <p className="modal-msg">
-            Zum Bestätigen bitte <b>LÖSCHEN</b> eintippen:
-          </p>
-          <input
-            className="tresor-reset-eingabe"
-            autoFocus
-            value={resetWort}
-            onChange={(e) => setResetWort(e.target.value)}
-          />
-          <div className="modal-actions">
-            <button className="btn ghost" onClick={() => setReset(false)}>Abbrechen</button>
-            <button className="btn btn-danger" disabled={resetWort.trim().toUpperCase() !== "LÖSCHEN"} onClick={allesLoeschen}>
-              Endgültig löschen
-            </button>
-          </div>
-        </Modal>
-      )}
+      {reset && <Zuruecksetzen onSchliessen={() => setReset(false)} onFertig={onZurueckgesetzt} />}
     </div>
+  );
+}
+
+const zahlwort = (n: number, eins: string, viele: string) => (n === 1 ? eins : `${n} ${viele}`);
+
+/** Etwa „2 verschluesselte Notizen und ein verschluesseltes Dokument"; leer, wenn es keine gibt. */
+function anderswoText({ notizen, dokumente }: Anderswo): string {
+  return [
+    notizen.length && zahlwort(notizen.length, "eine verschlüsselte Notiz", "verschlüsselte Notizen"),
+    dokumente.length && zahlwort(dokumente.length, "ein verschlüsseltes Dokument", "verschlüsselte Dokumente"),
+  ].filter(Boolean).join(" und ");
+}
+
+/**
+ * Der Notausgang. Er sagt vorher, was er alles kostet — auch das, was NICHT
+ * geloescht wird: Notizen und Dokumente haengen am selben Schluessel und waeren
+ * danach noch da, aber fuer immer unlesbar.
+ */
+function Zuruecksetzen({ onSchliessen, onFertig }: { onSchliessen: () => void; onFertig: () => void }) {
+  const [wort, setWort] = useState("");
+  const [fehler, setFehler] = useState<string | null>(null);
+  const [anderswo, setAnderswo] = useState<Anderswo | null>(null);
+  const [ladeFehler, setLadeFehler] = useState(false);
+  const { laeuft, ausfuehren } = useAktion(setFehler);
+
+  const zaehlen = useCallback(() => {
+    setLadeFehler(false);
+    verschluesseltesAnderswo().then(setAnderswo).catch(() => setLadeFehler(true));
+  }, []);
+  useEffect(zaehlen, [zaehlen]);
+
+  const loeschen = () => ausfuehren(async () => {
+    setFehler(null);
+    await tr.zuruecksetzen();
+    void aktualisiereStatus();
+    onFertig();
+  });
+  const betroffen = anderswo && anderswoText(anderswo);
+
+  return (
+    <Modal title="Tresor zurücksetzen" onClose={onSchliessen}>
+      <p className="modal-msg">
+        Damit werden alle Einträge und Anhänge gelöscht. Ohne Passwort oder
+        Wiederherstellungsschlüssel lassen sie sich nicht mehr entschlüsseln — es bleibt also
+        nichts Brauchbares zurück. Wiederherstellen kann man das nur noch aus einer Sicherung
+        im Backup-Bereich.
+      </p>
+      {ladeFehler ? (
+        <LadeFehler
+          text="Ob Notizen oder Dokumente betroffen sind, ließ sich nicht feststellen."
+          onErneut={zaehlen}
+        />
+      ) : anderswo === null ? (
+        <p className="modal-msg">Notizen und Dokumente werden geprüft…</p>
+      ) : betroffen ? (
+        <p className="tresor-hinweis" role="alert">
+          <Icon name="warnung" /> Am selben Schlüssel hängen außerdem: {betroffen} (der Papierkorb zählt mit).
+          Gelöscht wird davon nichts, aber mit dem Schlüssel verschwindet auch der Zugang: Der Inhalt ist
+          danach für immer unlesbar, auch mit dem bisherigen Passwort.
+        </p>
+      ) : null}
+      <p className="modal-msg">
+        Zum Bestätigen bitte <b>LÖSCHEN</b> eintippen:
+      </p>
+      <input
+        className="tresor-reset-eingabe"
+        autoFocus
+        value={wort}
+        onChange={(e) => setWort(e.target.value)}
+      />
+      {fehler && <div className="form-error" role="alert"><Icon name="warnung" /> {fehler}</div>}
+      <div className="modal-actions">
+        <button className="btn ghost" onClick={onSchliessen}>Abbrechen</button>
+        <button
+          className="btn btn-danger"
+          disabled={laeuft || anderswo === null || wort.trim().toUpperCase() !== "LÖSCHEN"}
+          onClick={() => void loeschen()}
+        >
+          Endgültig löschen
+        </button>
+      </div>
+    </Modal>
   );
 }
 
@@ -319,7 +333,7 @@ export function PasswortWechseln({
   const [pw, setPw] = useState("");
   const [pw2, setPw2] = useState("");
   const [fehler, setFehler] = useState<string | null>(null);
-  const [laeuft, setLaeuft] = useState(false);
+  const { laeuft, ausfuehren } = useAktion(setFehler);
   const feld = useRef<HTMLInputElement>(null);
 
   const g = guete(pw);
@@ -328,16 +342,8 @@ export function PasswortWechseln({
     e.preventDefault();
     if (pw.length < MIN_LAENGE) return setFehler(`Das Passwort braucht mindestens ${MIN_LAENGE} Zeichen.`);
     if (pw !== pw2) return setFehler("Die beiden Eingaben stimmen nicht überein.");
-    setLaeuft(true);
     setFehler(null);
-    try {
-      onFertig(await passwortAendern(dek, pw, meta));
-    } catch (err) {
-      setFehler(err instanceof Error ? err.message : "Das Passwort konnte nicht gewechselt werden.");
-      feld.current?.focus();
-    } finally {
-      setLaeuft(false);
-    }
+    if (!(await ausfuehren(async () => onFertig(await passwortAendern(dek, pw, meta))))) feld.current?.focus();
   }
 
   return (

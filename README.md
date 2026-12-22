@@ -122,8 +122,20 @@ Verbindung eine Ebene tiefer: keine Browser-Warnung, kein offener Port im
 Router, funktioniert auch von unterwegs.
 
 ```bash
-HOST=0.0.0.0 npm run dev      # oder: npm --prefix server start
+npm run build                             # Oberfläche bauen, nach jedem Update erneut
+HOST=0.0.0.0 npm --prefix server start
 ```
+
+In der PowerShell heißt die zweite Zeile
+`$env:HOST = "0.0.0.0"; npm --prefix server start`.
+
+Danach auf dem anderen Gerät `http://<Adresse des Rechners>:8787` öffnen.
+`npm run dev` reicht dafür nicht: Dort kommt die Oberfläche von Port 5180, und
+der bleibt immer auf dem eigenen Rechner.
+
+Über `http` und eine Adresse im Netz gibt der Browser seine Verschlüsselung
+nicht frei. Der Tresor und alles, was als verschlüsselt markiert ist, bleiben
+dort zu — wer sie unterwegs braucht, bindet ein Zertifikat ein (Variante C).
 
 Tailscale stellt auf Wunsch sogar ein echtes Zertifikat für den Gerätenamen
 aus (`tailscale cert`) — das lässt sich dann wie in Variante C einbinden.
@@ -149,7 +161,10 @@ deck.example.org {
 **`TRUST_PROXY` nicht vergessen.** Ohne die Angabe hält der Server jede Anfrage
 für unverschlüsselt (das Sitzungs-Cookie bekommt dann kein `Secure`) und sieht
 als Absender immer den Proxy — womit die Bremse gegen das Durchprobieren von
-Passwörtern alle Aufrufer in einen Topf wirft.
+Passwörtern alle Aufrufer in einen Topf wirft. Außerdem weist er dann den Namen
+`deck.example.org` ab: Solange er nur auf dem eigenen Rechner lauscht, nimmt er
+nur `localhost` an, damit keine fremde Webseite ihren Namen auf diesen Rechner
+umbiegen und so mitlesen kann.
 
 ### Variante C — Zertifikat direkt im Server
 
@@ -163,7 +178,8 @@ TLS_CERT=/pfad/cert.pem TLS_KEY=/pfad/key.pem HOST=0.0.0.0 npm --prefix server s
 
 Ist nur eines von beiden da, **bricht der Start ab** statt still auf `http`
 zurückzufallen — zu glauben, verschlüsselt zu senden, ist schlimmer als es
-nicht zu tun.
+nicht zu tun. Ein erneuertes Zertifikat übernimmt der laufende Server innerhalb
+einer Minute von selbst.
 
 ### Selbstsignierte Zertifikate
 
@@ -214,9 +230,10 @@ Was sich mit `DB_URL` sonst noch ändert:
   Paket nicht einmal installiert zu haben.
 
 > **Umziehen** geht über dieselbe Sicherung: Ein `.json`-Export lässt sich in
-> beide Richtungen einspielen — aus der lokalen Datei in die eigene Datenbank
-> und wieder zurück. Die Anhänge landen dabei automatisch dort, wo sie in der
-> Zielinstallation hingehören.
+> eine andere angeschlossene Datenbank und in eine lokale Installation
+> einspielen. Die Anhänge landen dabei automatisch dort, wo sie in der
+> Zielinstallation hingehören. Den umgekehrten Weg gibt es noch nicht: Eine
+> lokale Installation sichert als `.db`, und die passt nur wieder lokal.
 
 ### Umgebungsvariablen
 
@@ -224,9 +241,9 @@ Was sich mit `DB_URL` sonst noch ändert:
 |---|---|---|
 | `PORT` | `8787` | Port des Servers |
 | `HOST` | `127.0.0.1` | `0.0.0.0` macht ihn im Netz erreichbar |
-| `TRUST_PROXY` | *(aus)* | Anzahl der Proxys (meist `1`) oder `loopback` |
+| `TRUST_PROXY` | *(aus)* | Anzahl der Proxys (meist `1`; `true` heißt dasselbe) oder `loopback` |
 | `TLS_CERT` / `TLS_KEY` | `data/tls/…` | Zertifikat für direktes HTTPS |
-| `ORIGIN` | — | zusätzliche erlaubte Herkunft für CORS, z. B. `https://deck.example.org` |
+| `ORIGIN` | — | Adresse der Oberfläche, falls sie nicht vom selben Server kommt, z. B. `https://deck.example.org` (mehrere durch Komma getrennt) |
 | `DATA_DIR` | `data/` | wohin Sicherungen, Exporte und die lokale Datenbank gehören (Container-Volume) |
 | `DB_URL` | *(aus)* | eigene Datenbank statt der lokalen Datei (siehe Variante D) |
 | `DB_TOKEN` | — | Zugangstoken dazu, falls verlangt |
@@ -267,6 +284,16 @@ Zwei Regeln gelten dabei, seit die Datenbank auch eine angeschlossene sein kann:
   `index.ts` ruft das der Reihe nach auf, bevor der Server lauscht. Die Funktion
   muss mehrfaches Aufrufen aushalten (`CREATE TABLE IF NOT EXISTS`, Seeds hinter
   einem Merker in `settings`).
+
+### Tests
+
+```bash
+npm test
+```
+
+Jeder Test startet eine eigene, leere Instanz in einem temporären Ordner auf
+einem freien Port. Die eigenen Daten und ein laufendes CTRL·DECK bleiben
+unberührt.
 
 ### Gestaltung
 

@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { db, getSetting, setSetting } from "../db.js";
 import { EXPORT_DIR } from "../paths.js";
+import { datumPflicht, heuteLokal } from "../eingabe.js";
+import { mussTreffen, textOderNull, uhrzeitOderNull, zahlOderNull } from "./angaben.js";
 import {
   fruehestes, jeMonat, tageZaehlen,
   type Diagramm, type ProfilBeitrag, type ServerModule, type Treffer,
@@ -71,12 +73,49 @@ const now = () => new Date().toISOString();
 // Pfad in fremde Ordner ist in ausgelieferter Software wertlos, und der Knopf
 // „aus Original-TXT" haette bei jedem anderen den Bestand geloescht.
 
+// --- Dauer ----------------------------------------------------------------
+
+/**
+ * Minuten zwischen zwei Uhrzeiten, auch ueber Mitternacht (22:00–01:30 = 210).
+ *
+ * `null`, wenn eine Angabe fehlt oder beide gleich sind: Aus „20:00 bis 20:00"
+ * laesst sich nicht lesen, ob nichts war oder ein ganzer Tag.
+ */
+function minutenZwischen(start: string | null, ende: string | null): number | null {
+  const lies = (zeit: string | null) => {
+    const t = /^(\d{1,2}):(\d{2})$/.exec(zeit ?? "");
+    return t && Number(t[1]) <= 24 && Number(t[2]) <= 59 ? Number(t[1]) * 60 + Number(t[2]) : null;
+  };
+  const [von, bis] = [lies(start), lies(ende)];
+  if (von === null || bis === null || von === bis) return null;
+  return bis > von ? bis - von : bis - von + 24 * 60;
+}
+
+type EigeneZeile = {
+  id: number; datum: string; start: string | null; ende: string | null;
+  dauer_min: number | null; aktivitaet: string; lautstaerke: string | null; bemerkung: string | null;
+};
+
+/**
+ * Das eigene Protokoll, so wie es ueberall gezeigt und gezaehlt wird.
+ *
+ * Bis 0.4.1 ging jede Zeit ueber Mitternacht ohne Dauer in die Datenbank und
+ * galt dann als Ruhephase — im Beweispapier das Gegenteil dessen, was war.
+ * Diese Eintraege werden beim LESEN ergaenzt; die Tabelle bleibt, wie sie ist.
+ * Eine gespeicherte Dauer hat immer Vorrang vor der gerechneten.
+ */
+async function leseEigene(reihenfolge: string): Promise<EigeneZeile[]> {
+  const rows = await db.alle<EigeneZeile>(`SELECT * FROM noise_own ORDER BY ${reihenfolge}`);
+  return rows.map((r) => ({
+    ...r,
+    dauer_min: typeof r.dauer_min === "number" ? r.dauer_min : minutenZwischen(r.start, r.ende),
+  }));
+}
+
 // --- Statistik ------------------------------------------------------------
 
 async function ownStats() {
-  const rows = await db.alle<{ dauer_min: number | null; aktivitaet: string }>(
-    "SELECT dauer_min, aktivitaet FROM noise_own"
-  );
+  const rows = await leseEigene("id");
   const sessions = rows.filter((r) => r.dauer_min != null);
   const totalMin = sessions.reduce((s, r) => s + (r.dauer_min ?? 0), 0);
   const longest = sessions.reduce((m, r) => Math.max(m, r.dauer_min ?? 0), 0);
@@ -102,7 +141,7 @@ function pad(v: string | null, width: number): string {
 }
 
 async function exportOwnTxt(): Promise<string> {
-  const rows = await db.alle<any>("SELECT * FROM noise_own ORDER BY datum, start");
+  const rows = await leseEigene("datum, start");
   const s = await ownStats();
   const kopf = await kopfZeile();
   // Ohne hinterlegte Namen faellt die Zeile ganz weg, statt eine Leerzeile
@@ -162,45 +201,54 @@ const router = machRouter();
 
 // Eigenes Protokoll -------------------------------------------------------
 router.get("/own", async (_req, res) => {
-  res.json(await db.alle("SELECT * FROM noise_own ORDER BY datum DESC, start DESC"));
+  res.json(await leseEigene("datum DESC, start DESC"));
+});
+
+/** Die Felder eines eigenen Eintrags, geprueft. */
+const liesEigen = (b: any, alt?: EigeneZeile) => ({
+  datum: datumPflicht(b?.datum),
+  start: uhrzeitOderNull(b?.start, "Start", alt?.start),
+  ende: uhrzeitOderNull(b?.ende, "Ende", alt?.ende),
+  dauer: zahlOderNull(b?.dauer_min, "Dauer", { von: 0, ganz: true }),
+  aktivitaet: textOderNull(b?.aktivitaet, "Aktivität") ?? "Musik",
+  lautstaerke: textOderNull(b?.lautstaerke, "Lautstärke"),
+  bemerkung: textOderNull(b?.bemerkung, "Bemerkung"),
 });
 
 router.post("/own", async (req, res) => {
-  const b = req.body ?? {};
-  if (!b.datum) return res.status(400).json({ error: "datum fehlt" });
+  const e = liesEigen(req.body);
   const info = await db.schreibe(
     `INSERT INTO noise_own (datum, start, ende, dauer_min, aktivitaet, lautstaerke, bemerkung, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    b.datum,
-    b.start || null,
-    b.ende || null,
-    b.dauer_min ?? null,
-    b.aktivitaet || "Musik",
-    b.lautstaerke || null,
-    b.bemerkung || null,
-    now()
+    e.datum, e.start, e.ende, e.dauer ?? minutenZwischen(e.start, e.ende),
+    e.aktivitaet, e.lautstaerke, e.bemerkung, now()
   );
   res.json({ id: info.id });
 });
 
 router.put("/own/:id", async (req, res) => {
-  const b = req.body ?? {};
-  await db.schreibe(
-    `UPDATE noise_own SET datum=?, start=?, ende=?, dauer_min=?, aktivitaet=?, lautstaerke=?, bemerkung=? WHERE id=?`,
-    b.datum,
-    b.start || null,
-    b.ende || null,
-    b.dauer_min ?? null,
-    b.aktivitaet || "Musik",
-    b.lautstaerke || null,
-    b.bemerkung || null,
-    req.params.id
-  );
+  await db.transaktion(async () => {
+    const alt = await db.eine<EigeneZeile>("SELECT * FROM noise_own WHERE id=?", req.params.id);
+    mussTreffen(alt ? 1 : 0);
+    const e = liesEigen(req.body, alt);
+    // Wer nur die Bemerkung aendert, aendert nicht die Dauer. Uebernommene
+    // Eintraege haben teils eine Dauer, die nicht aus den Uhrzeiten folgt.
+    const zeitenGleich = alt!.start === e.start && alt!.ende === e.ende;
+    const hatteBeide = !!alt!.start && !!alt!.ende;
+    const alteDauer = typeof alt!.dauer_min === "number" ? alt!.dauer_min : null;
+    const dauer = e.dauer ?? (zeitenGleich && alteDauer !== null
+      ? alteDauer
+      : minutenZwischen(e.start, e.ende) ?? (hatteBeide ? null : alteDauer));
+    await db.schreibe(
+      `UPDATE noise_own SET datum=?, start=?, ende=?, dauer_min=?, aktivitaet=?, lautstaerke=?, bemerkung=? WHERE id=?`,
+      e.datum, e.start, e.ende, dauer, e.aktivitaet, e.lautstaerke, e.bemerkung, req.params.id
+    );
+  });
   res.json({ ok: true });
 });
 
 router.delete("/own/:id", async (req, res) => {
-  await db.schreibe("DELETE FROM noise_own WHERE id=?", req.params.id);
+  mussTreffen((await db.schreibe("DELETE FROM noise_own WHERE id=?", req.params.id)).zeilen);
   res.json({ ok: true });
 });
 
@@ -209,28 +257,38 @@ router.get("/foreign", async (_req, res) => {
   res.json(await db.alle("SELECT * FROM noise_foreign ORDER BY datum DESC, uhrzeit DESC"));
 });
 
+/** Die Felder eines fremden Vorfalls, geprueft. */
+const liesFremd = (b: any, bisher: string | null = null) => [
+  datumPflicht(b?.datum),
+  uhrzeitOderNull(b?.uhrzeit, "Uhrzeit", bisher),
+  textOderNull(b?.verursacher, "Verursacher") ?? "?",
+  textOderNull(b?.art, "Art des Lärms") ?? "?",
+  textOderNull(b?.bemerkung, "Bemerkung"),
+];
+
 router.post("/foreign", async (req, res) => {
-  const b = req.body ?? {};
-  if (!b.datum) return res.status(400).json({ error: "datum fehlt" });
   const info = await db.schreibe(
     `INSERT INTO noise_foreign (datum, uhrzeit, verursacher, art, bemerkung, created_at)
      VALUES (?, ?, ?, ?, ?, ?)`,
-    b.datum, b.uhrzeit || null, b.verursacher || "?", b.art || "?", b.bemerkung || null, now()
+    ...liesFremd(req.body), now()
   );
   res.json({ id: info.id });
 });
 
 router.put("/foreign/:id", async (req, res) => {
-  const b = req.body ?? {};
-  await db.schreibe(
-    `UPDATE noise_foreign SET datum=?, uhrzeit=?, verursacher=?, art=?, bemerkung=? WHERE id=?`,
-    b.datum, b.uhrzeit || null, b.verursacher || "?", b.art || "?", b.bemerkung || null, req.params.id
-  );
+  await db.transaktion(async () => {
+    const alt = await db.eine<{ uhrzeit: string | null }>("SELECT uhrzeit FROM noise_foreign WHERE id=?", req.params.id);
+    mussTreffen(alt ? 1 : 0);
+    await db.schreibe(
+      `UPDATE noise_foreign SET datum=?, uhrzeit=?, verursacher=?, art=?, bemerkung=? WHERE id=?`,
+      ...liesFremd(req.body, alt!.uhrzeit), req.params.id
+    );
+  });
   res.json({ ok: true });
 });
 
 router.delete("/foreign/:id", async (req, res) => {
-  await db.schreibe("DELETE FROM noise_foreign WHERE id=?", req.params.id);
+  mussTreffen((await db.schreibe("DELETE FROM noise_foreign WHERE id=?", req.params.id)).zeilen);
   res.json({ ok: true });
 });
 
@@ -264,7 +322,7 @@ router.put("/bericht", async (req, res) => {
 });
 
 router.post("/export", async (_req, res) => {
-  const stamp = new Date().toISOString().slice(0, 10);
+  const stamp = heuteLokal();
   const ownPath = path.join(EXPORT_DIR, `Laermprotokoll_Eigenes_${stamp}.txt`);
   const forPath = path.join(EXPORT_DIR, `Laermprotokoll_Fremdgeraeusche_${stamp}.txt`);
   const ownTxt = await exportOwnTxt();

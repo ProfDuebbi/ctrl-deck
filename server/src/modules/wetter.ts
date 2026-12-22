@@ -1,5 +1,7 @@
 import { machRouter } from "../route.js";
 import { getSetting, setSetting } from "../db.js";
+import { EingabeFehler } from "../eingabe.js";
+import { textPflicht, zahlPflicht } from "./angaben.js";
 import type { ServerModule } from "./index.js";
 
 // Open-Meteo: kostenlos, kein API-Key, keine Anmeldung.
@@ -65,6 +67,32 @@ async function savedLocation(): Promise<Location | null> {
   return { label, lat: Number(lat), lon: Number(lon) };
 }
 
+/** Laenger wartet niemand auf eine Temperatur. */
+const ZEITGRENZE_MS = 8000;
+
+/**
+ * Fragt Open-Meteo, mit Zeitgrenze und lesbarem Fehler.
+ *
+ * `fetch` wartet von sich aus minutenlang. Nahm der Dienst die Verbindung an
+ * und schwieg dann, blieb auch unsere eigene Antwort aus und die Kachel stand
+ * auf „lädt…", bis jemand neu lud.
+ */
+async function frageDienst(url: string, params: Record<string, string>): Promise<any> {
+  try {
+    const res = await fetch(`${url}?${new URLSearchParams(params)}`, {
+      signal: AbortSignal.timeout(ZEITGRENZE_MS),
+    });
+    if (!res.ok) throw new Error(`Open-Meteo ${res.status}`);
+    return await res.json();
+  } catch (e) {
+    const zuLangsam = e instanceof Error && e.name === "TimeoutError";
+    console.warn("[wetter] Open-Meteo:", e instanceof Error ? e.message : e);
+    throw zuLangsam
+      ? new EingabeFehler("Der Wetterdienst antwortet gerade nicht. Bitte später noch einmal versuchen.", 504)
+      : new EingabeFehler("Der Wetterdienst ist gerade nicht erreichbar. Bitte später noch einmal versuchen.", 502);
+  }
+}
+
 // Kleiner Cache, damit wir die API nicht bei jedem Aufruf treffen.
 let cache: { key: string; at: number; data: any } | null = null;
 const CACHE_MS = 10 * 60 * 1000;
@@ -73,7 +101,7 @@ async function fetchWeather(loc: Location) {
   const key = `${loc.lat},${loc.lon}`;
   if (cache && cache.key === key && Date.now() - cache.at < CACHE_MS) return cache.data;
 
-  const params = new URLSearchParams({
+  const raw = await frageDienst(FORECAST_URL, {
     latitude: String(loc.lat),
     longitude: String(loc.lon),
     current: "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m",
@@ -81,9 +109,6 @@ async function fetchWeather(loc: Location) {
     timezone: "auto",
     forecast_days: "5",
   });
-  const res = await fetch(`${FORECAST_URL}?${params}`);
-  if (!res.ok) throw new Error(`Open-Meteo ${res.status}`);
-  const raw = (await res.json()) as any;
 
   const c = raw.current;
   const data = {
@@ -139,21 +164,23 @@ const ortsName = (hit: any) =>
 router.get("/orte", async (req, res) => {
   const q = String(req.query.q ?? "").trim();
   if (q.length < 2) return res.json([]);
-  try {
-    const params = new URLSearchParams({ name: q, count: "6", language: "de", format: "json" });
-    const geo = (await (await fetch(`${GEO_URL}?${params}`)).json()) as any;
-    const treffer = (geo.results ?? []).map((hit: any) => ({
-      label: ortsName(hit),
-      lat: hit.latitude,
-      lon: hit.longitude,
-      land: hit.country ?? "",
-      einwohner: hit.population ?? null,
-    }));
-    res.json(treffer);
-  } catch {
-    res.status(502).json({ error: "Ortssuche nicht erreichbar" });
-  }
+  const geo = await frageDienst(GEO_URL, { name: q, count: "6", language: "de", format: "json" });
+  const treffer = (geo.results ?? []).map((hit: any) => ({
+    label: ortsName(hit),
+    lat: hit.latitude,
+    lon: hit.longitude,
+    land: hit.country ?? "",
+    einwohner: hit.population ?? null,
+  }));
+  res.json(treffer);
 });
+
+async function merkeOrt(label: string, lat: number, lon: number): Promise<void> {
+  await setSetting("wetter_label", label);
+  await setSetting("wetter_lat", String(lat));
+  await setSetting("wetter_lon", String(lon));
+  cache = null;
+}
 
 /**
  * Ort setzen — entweder mit fertigen Koordinaten aus der Suche (bevorzugt,
@@ -161,43 +188,28 @@ router.get("/orte", async (req, res) => {
  * blossen Namen, den der Server dann selbst nachschlaegt.
  */
 router.post("/location", async (req, res) => {
-  const lat = Number(req.body?.lat);
-  const lon = Number(req.body?.lon);
-  const label = String(req.body?.label ?? "").trim();
-  if (label && Number.isFinite(lat) && Number.isFinite(lon)) {
-    await setSetting("wetter_label", label);
-    await setSetting("wetter_lat", String(lat));
-    await setSetting("wetter_lon", String(lon));
-    cache = null;
+  const b = req.body ?? {};
+  if (b.lat !== undefined || b.lon !== undefined) {
+    const label = textPflicht(b.label, "Ort");
+    const lat = zahlPflicht(b.lat, "Breitengrad", { von: -90, bis: 90 });
+    const lon = zahlPflicht(b.lon, "Längengrad", { von: -180, bis: 180 });
+    await merkeOrt(label, lat, lon);
     return res.json({ label, lat, lon });
   }
 
-  const city = String(req.body?.city ?? "").trim();
-  if (!city) return res.status(400).json({ error: "Ort fehlt" });
-  try {
-    const params = new URLSearchParams({ name: city, count: "1", language: "de", format: "json" });
-    const geo = (await (await fetch(`${GEO_URL}?${params}`)).json()) as any;
-    const hit = geo.results?.[0];
-    if (!hit) return res.status(404).json({ error: "Ort nicht gefunden" });
-    const gefunden = ortsName(hit);
-    await setSetting("wetter_label", gefunden);
-    await setSetting("wetter_lat", String(hit.latitude));
-    await setSetting("wetter_lon", String(hit.longitude));
-    cache = null;
-    res.json({ label: gefunden, lat: hit.latitude, lon: hit.longitude });
-  } catch (e) {
-    res.status(502).json({ error: "Geocoding fehlgeschlagen" });
-  }
+  const city = textPflicht(b.city, "Ort");
+  const geo = await frageDienst(GEO_URL, { name: city, count: "1", language: "de", format: "json" });
+  const hit = geo.results?.[0];
+  if (!hit) return res.status(404).json({ error: `Einen Ort namens „${city}“ kennt der Wetterdienst nicht.` });
+  const gefunden = ortsName(hit);
+  await merkeOrt(gefunden, hit.latitude, hit.longitude);
+  res.json({ label: gefunden, lat: hit.latitude, lon: hit.longitude });
 });
 
 router.get("/current", async (_req, res) => {
   const loc = await savedLocation();
-  if (!loc) return res.status(404).json({ error: "kein Ort gesetzt" });
-  try {
-    res.json(await fetchWeather(loc));
-  } catch (e) {
-    res.status(502).json({ error: "Wetterabruf fehlgeschlagen" });
-  }
+  if (!loc) return res.status(404).json({ error: "Es ist noch kein Ort eingestellt." });
+  res.json(await fetchWeather(loc));
 });
 
 router.get("/summary", async (_req, res) => {

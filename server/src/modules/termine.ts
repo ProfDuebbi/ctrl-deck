@@ -113,7 +113,9 @@ router.get("/uebersicht", async (req, res) => {
   const heuteTermine = termine.filter((t) => t.datum === von);
   const ueberfaellig = termine.filter((t) => t.datum < von);
   res.json({
-    anzahl: termine.length,
+    // Nur was im Zeitraum liegt. Liegengebliebenes hat seine eigene Zahl und
+    // stand sonst doppelt auf der Kachel, einmal davon als „in 14 Tagen".
+    anzahl: termine.length - ueberfaellig.length,
     heute: heuteTermine.length,
     ueberfaellig: ueberfaellig.length,
     dringend: termine.filter((t) => t.dringend).length,

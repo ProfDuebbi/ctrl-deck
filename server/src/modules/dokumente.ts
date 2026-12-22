@@ -4,6 +4,7 @@ import { raw } from "express";
 import { machRouter } from "../route.js";
 import { db, sicherungMoeglich } from "../db.js";
 import { DOKUMENTE_DIR } from "../paths.js";
+import { datumOderNull } from "../eingabe.js";
 import {
   fruehestes, tageZaehlen,
   type ProfilBeitrag, type ProfilZahl, type ServerModule, type Termin, type Treffer,
@@ -82,6 +83,25 @@ async function einrichten(): Promise<void> {
   );
   if (!spalten.has("inhalt")) await db.exec("ALTER TABLE dokument_dateien ADD COLUMN inhalt BLOB");
 
+  /*
+   * Ob eine Datei verschluesselt ist, steht an der DATEI und nicht nur am
+   * Dokument. Beim Umstellen wandern die Dateien einzeln; brach das mittendrin
+   * ab, passte die Angabe am Dokument nicht mehr zu ihnen, und sie waren nicht
+   * mehr zu lesen.
+   *
+   * Bewusst ohne Vorgabewert: Zeilen aus einer aelteren Sicherung kommen als
+   * NULL an und werden hier nachgetragen. Massgeblich ist der Dateiname, denn
+   * Name und Inhalt wurden immer gemeinsam verschluesselt. Das stimmt auch bei
+   * Dateien, die ein frueherer Abbruch zurueckgelassen hat.
+   */
+  if (!spalten.has("verschluesselt"))
+    await db.exec("ALTER TABLE dokument_dateien ADD COLUMN verschluesselt INTEGER");
+  await db.schreibe(
+    `UPDATE dokument_dateien
+        SET verschluesselt = CASE WHEN dateiname LIKE 'v1:%:%' THEN 1 ELSE 0 END
+      WHERE verschluesselt IS NULL`
+  );
+
   // Der Papierkorb raeumt beim Start auf — dieselbe Linie wie bei den Notizen.
   // Die Dateien nimmt der Fremdschluessel NICHT mit, die muessen von Hand weg.
   const grenze = new Date(Date.now() - PAPIERKORB_TAGE * 86400000).toISOString();
@@ -116,14 +136,16 @@ function loescheDatei(id: number | bigint): void {
   try { fs.rmSync(dateiPfad(id)); } catch { /* schon weg oder nie dagewesen */ }
 }
 
-/** 64 MB — dieselbe Grenze wie bei den Tresor-Anhaengen. */
-const MAX_DATEI = "64mb";
+/**
+ * 64 MB — dieselbe Grenze wie bei den Tresor-Anhaengen. Der Zuschlag ist fuer
+ * das, was die Verschluesselung dazulegt (28 Byte): Sonst liesse sich eine
+ * Datei an der Grenze ablegen, aber nicht mehr verschluesseln.
+ */
+const MAX_DATEI = 64 * 1024 * 1024 + 1024;
 
 // --- Helfer ---------------------------------------------------------------
 
 const OHNE_TITEL = "Ohne Titel";
-
-const istDatum = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s);
 
 /** Vorgabe, wie viele Tage vor Ablauf gewarnt wird. */
 const VORWARN_STANDARD = 30;
@@ -174,8 +196,11 @@ type DateiZeile = {
   dateiname: string;
   typ: string;
   groesse: number;
+  verschluesselt: number;
   created_at: string;
 };
+
+const DATEI_SPALTEN = "id, dokument_id, dateiname, typ, groesse, verschluesselt, created_at";
 
 /**
  * Nimmt entgegen, was der Browser schickt, und gibt zurueck, was wirklich
@@ -205,14 +230,16 @@ function felderAus(b: Record<string, unknown>, nurGesetzte: boolean):
   for (const feld of ["ablageort", "notiz"] as const) {
     if (nurGesetzte && b[feld] === undefined) continue;
     const wert = String(b[feld] ?? "");
-    if (offen && wert.length > MAX_TEXT) return { fehler: "Der Text ist zu lang." };
+    if (offen && wert.length > MAX_TEXT)
+      return {
+        fehler: `${feld === "notiz" ? "Die Notiz" : "Der Ablageort"} ist zu lang ` +
+          `(${wert.length} Zeichen, höchstens ${MAX_TEXT}).`,
+      };
     f[feld] = wert;
   }
   for (const feld of ["datum", "ablauf"] as const) {
     if (nurGesetzte && b[feld] === undefined) continue;
-    const d = b[feld] == null ? "" : String(b[feld]);
-    if (d && !istDatum(d)) return { fehler: "Das ist kein gültiges Datum." };
-    f[feld] = d || null;
+    f[feld] = datumOderNull(b[feld], feld === "datum" ? "Ausgestellt am" : "Gültig bis");
   }
   if (!nurGesetzte || b.vorwarn_tage !== undefined) {
     const v = Number(b.vorwarn_tage);
@@ -242,11 +269,10 @@ router.get("/", async (req, res) => {
       ORDER BY ${imPapierkorb ? "geloescht_at DESC" : "updated_at DESC"}`
   );
   const dateien = await db.alle<DateiZeile>(
-    `SELECT f.id, f.dokument_id, f.dateiname, f.typ, f.groesse, f.created_at
-       FROM dokument_dateien f
-       JOIN dokumente d ON d.id = f.dokument_id
-      WHERE d.geloescht_at IS ${imPapierkorb ? "NOT" : ""} NULL
-      ORDER BY f.id`
+    `SELECT ${DATEI_SPALTEN} FROM dokument_dateien
+      WHERE dokument_id IN
+            (SELECT id FROM dokumente WHERE geloescht_at IS ${imPapierkorb ? "NOT" : ""} NULL)
+      ORDER BY id`
   );
   const jeDokument = new Map<number, DateiZeile[]>();
   for (const d of dateien) {
@@ -290,7 +316,7 @@ router.get("/:id", async (req, res) => {
   const r = await db.eine<Zeile>("SELECT * FROM dokumente WHERE id=?", req.params.id);
   if (!r) return res.status(404).json({ error: "Dokument nicht gefunden" });
   const dateien = await db.alle<DateiZeile>(
-    "SELECT id, dokument_id, dateiname, typ, groesse, created_at FROM dokument_dateien WHERE dokument_id=? ORDER BY id",
+    `SELECT ${DATEI_SPALTEN} FROM dokument_dateien WHERE dokument_id=? ORDER BY id`,
     r.id
   );
   res.json({ ...r, dateien });
@@ -375,6 +401,10 @@ router.post("/:id/zurueck", async (req, res) => {
  * Der MIME-Typ bleibt auch bei einem verschluesselten Dokument im Klartext:
  * Die Liste muss ohne offenen Tresor sagen koennen, ob hier ein PDF oder ein
  * Foto liegt, und mehr sagt er nicht. Genau wie die Groesse beim Tresor.
+ *
+ * `X-Datei-Ersetzt` nennt eine Datei desselben Dokuments, an deren Stelle die
+ * neue tritt — so wird beim Ver- und Entschluesseln umgestellt. Beides
+ * geschieht in einem Zug: Es gibt nie beide Fassungen und nie gar keine.
  */
 router.post("/:id/dateien", raw({ type: "application/octet-stream", limit: MAX_DATEI }), async (req, res) => {
   const dokument = await db.eine<{ id: number }>(
@@ -407,31 +437,40 @@ router.post("/:id/dateien", raw({ type: "application/octet-stream", limit: MAX_D
     name = name.slice(0, 255);
   }
 
+  const ersetzt = String(req.header("x-datei-ersetzt") ?? "").trim();
+  const alt = ersetzt
+    ? await db.eine<{ id: number; created_at: string }>(
+        "SELECT id, created_at FROM dokument_dateien WHERE id=? AND dokument_id=?", ersetzt, dokument.id
+      )
+    : undefined;
+  if (ersetzt && !alt)
+    return res.status(404).json({ error: "Die Datei, die ersetzt werden soll, ist nicht mehr da." });
+
   const typ = String(req.header("x-datei-typ") ?? "").trim().slice(0, 120);
   const groesse = Number(req.header("x-datei-groesse")) || daten.length;
-  const t = now();
+  const t = alt?.created_at ?? now();
 
-  if (inDatenbank()) {
-    // Zeile und Inhalt in einem Zug — eine Zeile ohne Inhalt waere eine Datei,
-    // die die Oberflaeche anbietet und die beim Anklicken nicht da ist.
-    const info = await db.schreibe(
-      "INSERT INTO dokument_dateien (dokument_id, dateiname, typ, groesse, created_at, inhalt) VALUES (?, ?, ?, ?, ?, ?)",
-      dokument.id, name, typ, groesse, t, new Uint8Array(daten)
-    );
-    return res.json({ id: info.id, dateiname: name, typ, groesse, created_at: t });
-  }
-
-  const info = await db.schreibe(
-    "INSERT INTO dokument_dateien (dokument_id, dateiname, typ, groesse, created_at) VALUES (?, ?, ?, ?, ?)",
-    dokument.id, name, typ, groesse, t
-  );
+  let neu: number | null = null;
   try {
-    fs.writeFileSync(dateiPfad(info.id), daten);
-  } catch {
-    await db.schreibe("DELETE FROM dokument_dateien WHERE id=?", info.id);
-    return res.status(500).json({ error: "Datei konnte nicht gespeichert werden" });
+    await db.transaktion(async () => {
+      const info = await db.schreibe(
+        `INSERT INTO dokument_dateien
+           (dokument_id, dateiname, typ, groesse, verschluesselt, created_at, inhalt)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        dokument.id, name, typ, groesse, verschluesselt ? 1 : 0, t,
+        inDatenbank() ? new Uint8Array(daten) : null
+      );
+      neu = info.id;
+      if (!inDatenbank()) fs.writeFileSync(dateiPfad(info.id), daten);
+      if (alt) await db.schreibe("DELETE FROM dokument_dateien WHERE id=?", alt.id);
+    });
+  } catch (fehler) {
+    console.error("[dokumente] Datei nicht gespeichert:", fehler);
+    if (neu != null) loescheDatei(neu);
+    return res.status(500).json({ error: "Die Datei konnte nicht gespeichert werden." });
   }
-  res.json({ id: info.id, dateiname: name, typ, groesse, created_at: t });
+  if (alt) loescheDatei(alt.id);
+  res.json({ id: neu, dateiname: name, typ, groesse, verschluesselt: verschluesselt ? 1 : 0, created_at: t });
 });
 
 router.get("/dateien/:fid", async (req, res) => {
@@ -462,18 +501,21 @@ router.delete("/dateien/:fid", async (req, res) => {
  * `ablauf` ist ein echter Verfall — ein Ausweis, der abgelaufen ist, ist
  * ungueltig. Deshalb `ablauf` und nicht `aufgabe`; dringend wird es, sobald
  * die Vorwarnzeit angebrochen ist.
+ *
+ * `von` bleibt absichtlich ungenutzt: Was schon abgelaufen ist, liefert jedes
+ * Modul unabhaengig vom Fenster mit (siehe termine.ts). Sonst verschwaende ein
+ * Ausweis genau an dem Tag aus dem Faden, an dem er ungueltig wird.
  */
-async function termine(von: string, bis: string): Promise<Termin[]> {
+async function termine(_von: string, bis: string): Promise<Termin[]> {
   const rows = await db.alle<Zeile>(
     `SELECT * FROM dokumente
-      WHERE ablauf IS NOT NULL AND geloescht_at IS NULL AND ablauf BETWEEN ? AND ?`,
-    von, bis
+      WHERE ablauf IS NOT NULL AND ablauf <> '' AND geloescht_at IS NULL AND ablauf <= ?`,
+    bis
   );
-  const heute = new Date();
+  const jetzt = new Date();
+  const heute = Date.UTC(jetzt.getFullYear(), jetzt.getMonth(), jetzt.getDate());
   return rows.map((r) => {
-    const tage = Math.round(
-      (new Date(`${r.ablauf}T00:00:00`).getTime() - heute.getTime()) / 86400000
-    );
+    const tage = Math.round((Date.parse(`${r.ablauf}T00:00:00Z`) - heute) / 86400000);
     return {
       id: `dokumente:ablauf:${r.id}`,
       datum: r.ablauf!,

@@ -3,6 +3,7 @@ import { machRouter } from "../route.js";
 import fs from "node:fs";
 import path from "node:path";
 import { db, getSetting, setSetting, sicherungMoeglich } from "../db.js";
+import { datumOderNull } from "../eingabe.js";
 import { TRESOR_DIR } from "../paths.js";
 import {
   fruehestes, tageZaehlen,
@@ -96,6 +97,13 @@ interface TresorMeta {
   salt: string;
   /** Der mit dem Passwort-Schluessel eingewickelte Datenschluessel. */
   wrapped: string;
+  /**
+   * Ein bekannter Text, mit dem Datenschluessel verschluesselt. Daran erkennt
+   * der Browser, ob ein eingetippter Wiederherstellungsschluessel zu DIESEM
+   * Tresor gehoert. Fehlt bei Tresoren von frueher, bis sie das naechste Mal
+   * mit dem Passwort geoeffnet werden.
+   */
+  probe?: string;
   created_at: string;
   changed_at: string;
 }
@@ -109,6 +117,8 @@ async function leseMeta(): Promise<TresorMeta | null> {
     return null;
   }
 }
+
+const istProbe = (v: unknown): v is string => typeof v === "string" && /^v1:[^:]+:[^:]+$/.test(v);
 
 /** Nimmt nur an, was wirklich nach Meta aussieht — sonst sperrt man sich aus. */
 function pruefeMeta(m: unknown): TresorMeta | null {
@@ -124,6 +134,7 @@ function pruefeMeta(m: unknown): TresorMeta | null {
     iter,
     salt: o.salt,
     wrapped: o.wrapped,
+    ...(istProbe(o.probe) ? { probe: o.probe } : {}),
     created_at: typeof o.created_at === "string" ? o.created_at : now(),
     changed_at: now(),
   };
@@ -152,8 +163,6 @@ function tageBis(datum: string): number {
   if (!j || !m || !t) return Number.POSITIVE_INFINITY;
   return Math.round((Date.UTC(j, m - 1, t) - a) / 86400000);
 }
-
-const ISO_DATUM = /^\d{4}-\d{2}-\d{2}$/;
 
 async function dateienZu(ids: number[]): Promise<Map<number, unknown[]>> {
   const map = new Map<number, unknown[]>();
@@ -238,6 +247,8 @@ router.put("/passwort", async (req, res) => {
     if (!alt) return "nicht-eingerichtet" as const;
     if (String(req.body?.bisher ?? "") !== alt.salt) return "veraltet" as const;
     meta.created_at = alt.created_at;
+    // Der Datenschluessel bleibt beim Wechsel derselbe, also auch die Probe.
+    if (alt.probe) meta.probe = alt.probe;
     await setSetting("tresor_meta", JSON.stringify(meta));
     return "ok" as const;
   });
@@ -246,6 +257,23 @@ router.put("/passwort", async (req, res) => {
   if (stand === "veraltet")
     return res.status(409).json({ error: "Der Tresor wurde zwischenzeitlich geändert — bitte neu laden." });
   res.json({ ok: true, meta });
+});
+
+/**
+ * Die Schluesselprobe nachtragen — einmal, bei einem Tresor von frueher.
+ * Eine vorhandene wird nie ersetzt, und das Salz muss noch stimmen: Sonst
+ * haengte ein alter Tab die Probe eines Schluessels an, der hier nicht gilt.
+ */
+router.put("/probe", async (req, res) => {
+  const probe = req.body?.probe;
+  if (!istProbe(probe)) return res.status(400).json({ error: "unvollständige Tresor-Daten" });
+  const nachgetragen = await db.transaktion(async () => {
+    const meta = await leseMeta();
+    if (!meta || meta.probe || String(req.body?.bisher ?? "") !== meta.salt) return false;
+    await setSetting("tresor_meta", JSON.stringify({ ...meta, probe }));
+    return true;
+  });
+  res.json({ ok: nachgetragen });
 });
 
 /** Alle Eintraege — als Chiffrat. Entschluesselt wird im Browser. */
@@ -265,10 +293,9 @@ function rumpf(req: { body?: Record<string, unknown> }) {
   const b = req.body ?? {};
   const titel = feld(b.titel);
   const wert = feld(b.wert);
-  const ablauf = feld(b.ablauf);
   if (!titel) return { error: "Titel fehlt" as const };
   if (!wert) return { error: "Wert fehlt" as const };
-  if (ablauf && !ISO_DATUM.test(ablauf)) return { error: "ungültiges Ablaufdatum" as const };
+  const ablauf = datumOderNull(b.ablauf, "Gültig bis");
   const vorwarn = Number(b.vorwarn_tage);
   return {
     titel,
@@ -412,13 +439,17 @@ router.delete("/", async (_req, res) => {
  * verschluesselt — der Faden kann warnen, ohne dass der Tresor offen ist.
  * Der Titel bleibt dagegen Chiffrat und wird hier nicht angefasst; deshalb
  * steht in der Zeile die Kategorie („Ausweis läuft ab"), nicht der Eintrag.
+ *
+ * Eine untere Grenze gibt es absichtlich nicht: Ein abgelaufener Ausweis
+ * bleibt ungueltig, bis jemand den Eintrag aendert. Verschwaende er am Tag
+ * danach aus dem Faden, fehlte die Erinnerung genau dann, wenn sie zaehlt.
  */
-async function termine(von: string, bis: string): Promise<Termin[]> {
+async function termine(_von: string, bis: string): Promise<Termin[]> {
   const rows = await db.alle<{ id: number; kategorie: string; ablauf: string }>(
-    "SELECT id, kategorie, ablauf FROM tresor_eintraege WHERE ablauf IS NOT NULL"
+    "SELECT id, kategorie, ablauf FROM tresor_eintraege WHERE ablauf IS NOT NULL AND ablauf <> ''"
   );
   return rows
-    .filter((r) => r.ablauf >= von && r.ablauf <= bis)
+    .filter((r) => r.ablauf <= bis)
     .map((r) => ({
       id: `tresor:ablauf:${r.id}`,
       datum: r.ablauf,

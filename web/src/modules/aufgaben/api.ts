@@ -24,7 +24,14 @@ export const ag = {
   due: () => api<Task[]>(`${base}/due`),
   create: (t: Partial<Task>) => api<{ id: number }>(`${base}/tasks`, { method: "POST", body: JSON.stringify(t) }),
   update: (id: number, t: Partial<Task>) => api(`${base}/tasks/${id}`, { method: "PUT", body: JSON.stringify(t) }),
-  done: (id: number) => api<{ recurred: boolean; next?: string }>(`${base}/tasks/${id}/done`, { method: "POST" }),
+  /**
+   * Abhaken. Der angezeigte Termin geht mit: Steht die Aufgabe inzwischen
+   * woanders, laesst der Server sie in Ruhe (`unveraendert`).
+   */
+  done: (t: Pick<Task, "id" | "faellig_datum">) =>
+    api<{ recurred: boolean; next?: string; unveraendert?: boolean }>(`${base}/tasks/${t.id}/done`, {
+      method: "POST", body: JSON.stringify({ faellig_datum: t.faellig_datum }),
+    }),
   reopen: (id: number) => api(`${base}/tasks/${id}/reopen`, { method: "POST" }),
   remove: (id: number) => api(`${base}/tasks/${id}`, { method: "DELETE" }),
 };
@@ -49,6 +56,9 @@ export function dueDate(t: Task): Date | null {
   return new Date(y, m - 1, d, 0, 0);
 }
 
+/** „2026-12-24" → „24.12.2026". */
+export const tagText = (datum: string) => datum.split("-").reverse().join(".");
+
 /** Menschliche Fälligkeits-Angabe: "heute 18:00", "morgen", "in 3 Tagen", "überfällig · gestern". */
 export function dueLabel(t: Task): { text: string; state: "overdue" | "today" | "soon" | "later" } | null {
   const dt = dueDate(t);
@@ -66,7 +76,9 @@ export function dueLabel(t: Task): { text: string; state: "overdue" | "today" | 
   else if (diffDays < 0) label = `vor ${-diffDays} Tagen`;
   else label = `in ${diffDays} Tagen${zeit}`;
 
-  const overdue = dt.getTime() < Date.now();
+  // Ohne Uhrzeit gilt der ganze Tag: Was heute dran ist, ist nicht schon seit
+  // Mitternacht ueberfaellig.
+  const overdue = t.faellig_zeit ? dt.getTime() < Date.now() : diffDays < 0;
   let state: "overdue" | "today" | "soon" | "later";
   if (overdue) state = "overdue";
   else if (diffDays === 0) state = "today";

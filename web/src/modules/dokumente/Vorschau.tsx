@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { Icon } from "../../core/Icon";
 import { useDialogTaste } from "./dialog";
-import { dateiHolen, groesseText, istVorschaubar, type Datei } from "./api";
+import { zuB64 } from "../tresor/crypto";
+import { anzeigeArt, dateiHolen, groesseText, type Datei } from "./api";
 
 /**
  * Der Betrachter: PDF und Bilder direkt ansehen, ohne sie vorher auszupacken.
@@ -15,31 +16,46 @@ import { dateiHolen, groesseText, istVorschaubar, type Datei } from "./api";
  * Die Adresse wird beim Schliessen wieder freigegeben. Ohne das haelt der
  * Browser jede je geoeffnete Datei im Speicher, bis die Seite neu laedt — bei
  * einem Ordner voller Scans ist das schnell dreistellig in Megabyte.
+ *
+ * Es sind zwei Adressen, weil Zeigen und Herunterladen Verschiedenes brauchen:
+ * Zum Zeigen muss der Typ stimmen, und der ist auf Harmloses beschraenkt (siehe
+ * `anzeigeArt`). Der Knopf zum Herunterladen traegt dagegen nie einen Typ, den
+ * ein Browser ausfuehren koennte — auch nicht in einem eigenen Tab.
  */
 export function Vorschau({
-  datei, chiffriert, schluessel, onClose,
+  datei, schluessel, onClose,
 }: {
   datei: Datei;
-  chiffriert: boolean;
   schluessel: CryptoKey | null;
   onClose: () => void;
 }) {
-  const [url, setUrl] = useState<string | null>(null);
+  const [adressen, setAdressen] = useState<{ zeigen: string | null; laden: string } | null>(null);
   const [fehler, setFehler] = useState<string | null>(null);
+  const anzeige = anzeigeArt(datei.typ);
 
   useDialogTaste(onClose);
 
   useEffect(() => {
-    let adresse: string | null = null;
+    const angelegt: string[] = [];
     let verworfen = false;
+    const blobAdresse = (inhalt: ArrayBuffer, typ: string) => {
+      const adresse = URL.createObjectURL(new Blob([inhalt], { type: typ }));
+      angelegt.push(adresse);
+      return adresse;
+    };
 
-    dateiHolen(datei, chiffriert, schluessel)
-      .then((blob) => {
+    dateiHolen(datei, schluessel)
+      .then((inhalt) => {
         // Kam die Antwort erst nach dem Schliessen, gibt es niemanden mehr,
         // der die Adresse je freigäbe — dann gar nicht erst eine anlegen.
         if (verworfen) return;
-        adresse = URL.createObjectURL(blob);
-        setUrl(adresse);
+        const art = anzeigeArt(datei.typ);
+        setAdressen({
+          zeigen: !art ? null
+            : art.adresse === "data" ? `data:${art.typ};base64,${zuB64(inhalt)}`
+            : blobAdresse(inhalt, art.typ),
+          laden: blobAdresse(inhalt, "application/octet-stream"),
+        });
       })
       .catch((e) => {
         if (!verworfen) setFehler(e instanceof Error ? e.message : "Die Datei ließ sich nicht öffnen.");
@@ -47,11 +63,9 @@ export function Vorschau({
 
     return () => {
       verworfen = true;
-      if (adresse) URL.revokeObjectURL(adresse);
+      for (const adresse of angelegt) URL.revokeObjectURL(adresse);
     };
-  }, [datei, chiffriert, schluessel]);
-
-  const zeigbar = istVorschaubar(datei.typ);
+  }, [datei, schluessel]);
 
   return (
     <div className="dk-vorschau-huelle" onClick={onClose}>
@@ -65,8 +79,8 @@ export function Vorschau({
         <div className="dk-vorschau-kopf">
           <span className="dk-vorschau-name">{datei.name}</span>
           <span className="dk-vorschau-meta">{groesseText(datei.groesse)}</span>
-          {url && (
-            <a className="btn ghost small" href={url} download={datei.name}>
+          {adressen && (
+            <a className="btn ghost small" href={adressen.laden} download={datei.name}>
               <Icon name="export" /> Herunterladen
             </a>
           )}
@@ -77,18 +91,18 @@ export function Vorschau({
 
         <div className="dk-vorschau-buehne">
           {fehler && <p className="empty"><Icon name="warnung" /> {fehler}</p>}
-          {!fehler && !url && <p className="empty">wird geöffnet…</p>}
-          {!fehler && url && !zeigbar && (
+          {!fehler && !adressen && <p className="empty">wird geöffnet…</p>}
+          {!fehler && adressen && !adressen.zeigen && (
             <p className="empty">
               Diesen Dateityp kann der Browser nicht anzeigen — lade sie herunter,
               dann öffnet sie das Programm, das dafür da ist.
             </p>
           )}
-          {!fehler && url && zeigbar && datei.typ.startsWith("image/") && (
-            <img src={url} alt={datei.name} />
+          {!fehler && adressen?.zeigen && anzeige?.art === "bild" && (
+            <img src={adressen.zeigen} alt={datei.name} />
           )}
-          {!fehler && url && zeigbar && datei.typ === "application/pdf" && (
-            <iframe src={url} title={datei.name} />
+          {!fehler && adressen?.zeigen && anzeige?.art === "pdf" && (
+            <iframe src={adressen.zeigen} title={datei.name} />
           )}
         </div>
       </div>

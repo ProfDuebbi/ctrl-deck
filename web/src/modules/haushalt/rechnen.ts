@@ -1,31 +1,32 @@
+import { leseZahl } from "../../core/eingabe";
+
 /**
  * Kleiner Rechenausdruck-Auswerter für den Haushalts-Taschenrechner.
  *
  * Bewusst ein eigener Parser statt eval(): Nutzereingabe wird hier niemals
  * als Code ausgeführt. Unterstützt + − × ÷, Klammern, Vorzeichen und
- * deutsche Kommazahlen ("12,50 + 3").
+ * deutsch geschriebene Zahlen ("1.234,50 + 3").
  */
 
 type Token = { t: "num"; v: number } | { t: "op"; v: string };
 
 function tokenize(eingabe: string): Token[] {
-  // Anzeigezeichen auf Rechenzeichen normalisieren, Komma auf Punkt.
+  // Anzeigezeichen auf Rechenzeichen normalisieren.
   const src = eingabe
     .replace(/\s+/g, "")
     .replace(/[×xX*]/g, "*")
     .replace(/[÷:]/g, "/")
-    .replace(/[−–—]/g, "-")
-    .replace(/,/g, ".");
+    .replace(/[−–—]/g, "-");
 
   const out: Token[] = [];
   let i = 0;
   while (i < src.length) {
     const c = src[i];
-    if (/[0-9.]/.test(c)) {
+    if (/[0-9.,]/.test(c)) {
       let j = i;
-      while (j < src.length && /[0-9.]/.test(src[j])) j++;
+      while (j < src.length && /[0-9.,]/.test(src[j])) j++;
       const roh = src.slice(i, j);
-      const zahl = Number(roh);
+      const zahl = leseZahl(roh);
       if (!Number.isFinite(zahl)) throw new Error(`„${roh}" ist keine gültige Zahl`);
       out.push({ t: "num", v: zahl });
       i = j;

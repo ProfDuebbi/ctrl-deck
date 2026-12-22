@@ -342,6 +342,10 @@ html[data-haut="nexus"] .hero-start .hero-weather-metrics { border-left-color: r
 /* Die Kachelwand darunter rueckt an das auslaufende Bild heran. */
 html[data-haut="nexus"] .hero-start + section { position: relative; z-index: 1; }
 
+/* Hier faellt der Seitenabstand des Kits weg (siehe bruecke.css). */
+@media (max-width: 620px) {
+  html[data-haut="nexus"] .hero-start { --rand-x: 18px; }
+}
 @media (max-width: 720px) {
   html[data-haut="nexus"] .hero-start {
     min-height: 0;

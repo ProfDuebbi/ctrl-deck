@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Icon } from "../../core/Icon";
 import { useConfirm } from "../../core/ui";
+import { useAktion } from "../../core/aktion";
+import { heuteLokal, leseZahl } from "../../core/eingabe";
 import {
-  fz, ARTEN, EINTRAG_ARTEN, euro, fristText, verbrauch,
-  type Eintrag, type Fahrzeug, type FahrzeugArt,
+  fz, ARTEN, EINTRAG_ARTEN, euro, fristText, schluessigeStaende, verbrauch,
+  type Eintrag, type EintragArt, type Fahrzeug, type FahrzeugArt,
 } from "./api";
 
 /**
@@ -19,11 +21,19 @@ const leeresFormular = () => ({
   hu_bis: "", versicherung_bis: "", steuer_bis: "", inspektion_bis: "", notiz: "",
 });
 
-const heute = () => {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-};
+const leererEintrag = (art: EintragArt = "tanken") => ({
+  datum: heuteLokal(), art, km: "", liter: "", betrag: "", notiz: "",
+});
+
+const alsText = (n: number | null) => (n === null ? "" : String(n).replace(".", ","));
+
+/** Leer bleibt leer; Unlesbares ist ein Fehler, statt still als „leer" gespeichert zu werden. */
+function leseFeld(text: string, feld: string): number | null {
+  if (!text.trim()) return null;
+  const n = leseZahl(text);
+  if (!(n >= 0)) throw new Error(`${feld}: „${text.trim()}“ ist keine Zahl.`);
+  return n;
+}
 
 export function View() {
   const confirm = useConfirm();
@@ -33,38 +43,42 @@ export function View() {
   const [form, setForm] = useState(leeresFormular());
   const [editId, setEditId] = useState<number | null>(null);
   const [fehler, setFehler] = useState<string | null>(null);
-  const [neuerEintrag, setNeuerEintrag] = useState({
-    datum: heute(), art: "tanken", km: "", liter: "", betrag: "", notiz: "",
-  });
+  const [eintragForm, setEintragForm] = useState(leererEintrag());
+  const [eintragId, setEintragId] = useState<number | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const flash = (m: string) => { setToast(m); setTimeout(() => setToast(null), 3500); };
+  const { laeuft, ausfuehren } = useAktion(flash);
 
   const laden = useCallback(() => fz.liste().then(setListe), []);
   useEffect(() => { laden(); }, [laden]);
   useEffect(() => {
+    setEintragId(null);
+    setEintragForm(leererEintrag());
     if (offenId == null) { setEintraege([]); return; }
     fz.eintraege(offenId).then(setEintraege);
   }, [offenId]);
 
   const offen = liste.find((f) => f.id === offenId) ?? null;
   const werte = useMemo(() => verbrauch(eintraege), [eintraege]);
-  const kmStand = useMemo(
-    () => eintraege.filter((e) => e.km != null).sort((a, b) => (b.km ?? 0) - (a.km ?? 0))[0]?.km ?? null,
-    [eintraege]
-  );
+  const staende = useMemo(() => schluessigeStaende(eintraege), [eintraege]);
+  const kmStand = staende[staende.length - 1]?.km ?? null;
+  const unpassend = eintraege.filter((e) => e.km != null).length - staende.length;
+
+  const leeren = () => { setEditId(null); setFehler(null); setForm(leeresFormular()); };
+  const leereEintrag = () => { setEintragId(null); setEintragForm(leererEintrag(eintragForm.art)); };
 
   async function speichern(e: React.FormEvent) {
     e.preventDefault();
     if (!form.name.trim()) return setFehler("Bitte einen Namen angeben.");
     const daten = { ...form, name: form.name.trim() };
-    try {
+    await ausfuehren(async () => {
       if (editId != null) await fz.aendern(editId, daten);
       else await fz.anlegen(daten);
-      setForm(leeresFormular());
-      setEditId(null);
-      setFehler(null);
+      leeren();
       await laden();
-    } catch {
-      setFehler("Konnte nicht gespeichert werden.");
-    }
+      flash(editId != null ? "Fahrzeug aktualisiert." : `„${daten.name}“ angelegt.`);
+    });
   }
 
   function bearbeiten(f: Fahrzeug) {
@@ -85,24 +99,56 @@ export function View() {
       confirmLabel: "Löschen", danger: true,
     });
     if (!ok) return;
-    await fz.loeschen(f.id);
-    if (offenId === f.id) setOffenId(null);
-    await laden();
+    await ausfuehren(async () => {
+      await fz.loeschen(f.id);
+      if (offenId === f.id) setOffenId(null);
+      if (editId === f.id) leeren();
+      await laden();
+      flash("Fahrzeug gelöscht.");
+    });
   }
 
   async function eintragen(e: React.FormEvent) {
     e.preventDefault();
     if (offenId == null) return;
-    await fz.eintragen(offenId, {
-      datum: neuerEintrag.datum,
-      art: neuerEintrag.art as Eintrag["art"],
-      km: neuerEintrag.km ? Number(neuerEintrag.km.replace(",", ".")) : null,
-      liter: neuerEintrag.liter ? Number(neuerEintrag.liter.replace(",", ".")) : null,
-      betrag: neuerEintrag.betrag ? Number(neuerEintrag.betrag.replace(",", ".")) : null,
-      notiz: neuerEintrag.notiz || null,
+    if (!eintragForm.datum) return flash("Bitte ein Datum angeben.");
+    await ausfuehren(async () => {
+      const daten = {
+        datum: eintragForm.datum,
+        art: eintragForm.art,
+        km: leseFeld(eintragForm.km, "Kilometerstand"),
+        liter: leseFeld(eintragForm.liter, "Liter"),
+        betrag: leseFeld(eintragForm.betrag, "Betrag"),
+        notiz: eintragForm.notiz || null,
+      };
+      if (eintragId != null) await fz.eintragAendern(eintragId, daten);
+      else await fz.eintragen(offenId, daten);
+      leereEintrag();
+      setEintraege(await fz.eintraege(offenId));
+      flash(eintragId != null ? "Eintrag aktualisiert." : "Eintrag gespeichert.");
     });
-    setNeuerEintrag({ datum: heute(), art: neuerEintrag.art, km: "", liter: "", betrag: "", notiz: "" });
-    setEintraege(await fz.eintraege(offenId));
+  }
+
+  function eintragBearbeiten(e: Eintrag) {
+    setEintragId(e.id);
+    setEintragForm({
+      datum: e.datum, art: e.art, km: alsText(e.km), liter: alsText(e.liter),
+      betrag: alsText(e.betrag), notiz: e.notiz ?? "",
+    });
+  }
+
+  async function eintragLoeschen(e: Eintrag) {
+    const ok = await confirm({
+      title: "Eintrag löschen", message: "Diesen Eintrag aus dem Fahrtenbuch wirklich löschen?",
+      confirmLabel: "Löschen", danger: true,
+    });
+    if (!ok) return;
+    await ausfuehren(async () => {
+      await fz.eintragLoeschen(e.id);
+      if (eintragId === e.id) leereEintrag();
+      setEintraege(await fz.eintraege(e.fahrzeug_id));
+      flash("Eintrag gelöscht.");
+    });
   }
 
   return (
@@ -147,6 +193,11 @@ export function View() {
                 <div className="hh-kachel">
                   <span className="hh-lbl">Kilometerstand</span>
                   <span className="hh-wert">{kmStand != null ? kmStand.toLocaleString("de-DE") + " km" : "—"}</span>
+                  {unpassend > 0 && (
+                    <span className="hh-sub">
+                      {unpassend === 1 ? "ein Stand passt nicht zu den anderen" : `${unpassend} Stände passen nicht zu den anderen`}
+                    </span>
+                  )}
                 </div>
                 <div className="hh-kachel">
                   <span className="hh-lbl">Verbrauch</span>
@@ -162,21 +213,26 @@ export function View() {
               </div>
 
               <form className="entry-form" onSubmit={eintragen}>
-                <input type="date" aria-label="Datum" value={neuerEintrag.datum}
-                  onChange={(e) => setNeuerEintrag({ ...neuerEintrag, datum: e.target.value })} />
-                <select aria-label="Art" value={neuerEintrag.art}
-                  onChange={(e) => setNeuerEintrag({ ...neuerEintrag, art: e.target.value })}>
+                <input type="date" aria-label="Datum" value={eintragForm.datum}
+                  onChange={(e) => setEintragForm({ ...eintragForm, datum: e.target.value })} />
+                <select aria-label="Art" value={eintragForm.art}
+                  onChange={(e) => setEintragForm({ ...eintragForm, art: e.target.value as EintragArt })}>
                   {EINTRAG_ARTEN.map((a) => <option key={a.wert} value={a.wert}>{a.label}</option>)}
                 </select>
                 <input placeholder="km-Stand" inputMode="numeric" style={{ maxWidth: 110 }}
-                  value={neuerEintrag.km} onChange={(e) => setNeuerEintrag({ ...neuerEintrag, km: e.target.value })} />
+                  value={eintragForm.km} onChange={(e) => setEintragForm({ ...eintragForm, km: e.target.value })} />
                 <input placeholder="Liter" inputMode="decimal" style={{ maxWidth: 90 }}
-                  value={neuerEintrag.liter} onChange={(e) => setNeuerEintrag({ ...neuerEintrag, liter: e.target.value })} />
+                  value={eintragForm.liter} onChange={(e) => setEintragForm({ ...eintragForm, liter: e.target.value })} />
                 <input placeholder="Betrag €" inputMode="decimal" style={{ maxWidth: 100 }}
-                  value={neuerEintrag.betrag} onChange={(e) => setNeuerEintrag({ ...neuerEintrag, betrag: e.target.value })} />
+                  value={eintragForm.betrag} onChange={(e) => setEintragForm({ ...eintragForm, betrag: e.target.value })} />
                 <input className="wide" placeholder="Notiz"
-                  value={neuerEintrag.notiz} onChange={(e) => setNeuerEintrag({ ...neuerEintrag, notiz: e.target.value })} />
-                <button className="btn" type="submit"><Icon name="plus" /> Eintrag</button>
+                  value={eintragForm.notiz} onChange={(e) => setEintragForm({ ...eintragForm, notiz: e.target.value })} />
+                <button className="btn" type="submit" disabled={laeuft}>
+                  {eintragId != null ? "Speichern" : <><Icon name="plus" /> Eintrag</>}
+                </button>
+                {eintragId != null && (
+                  <button type="button" className="btn ghost" onClick={leereEintrag}>Abbrechen</button>
+                )}
               </form>
 
               <ul className="fz-liste">
@@ -188,8 +244,10 @@ export function View() {
                     <span className="fz-zahl">{e.liter != null ? e.liter.toFixed(2).replace(".", ",") + " l" : ""}</span>
                     <span className="fz-zahl">{e.betrag != null ? euro(e.betrag) : ""}</span>
                     <span className="fz-notiz">{e.notiz}</span>
-                    <button className="icon-btn danger" title="Eintrag entfernen"
-                      onClick={async () => { await fz.eintragLoeschen(e.id); setEintraege(await fz.eintraege(f.id)); }}>
+                    <button className="icon-btn" title="Bearbeiten" onClick={() => eintragBearbeiten(e)}>
+                      <Icon name="bearbeiten" />
+                    </button>
+                    <button className="icon-btn danger" title="Löschen" onClick={() => eintragLoeschen(e)}>
                       <Icon name="loeschen" />
                     </button>
                   </li>
@@ -228,15 +286,17 @@ export function View() {
         {fehler && <div className="form-error" role="alert"><Icon name="warnung" /> {fehler}</div>}
         <div className="modal-actions">
           {editId != null && (
-            <button type="button" className="btn ghost" onClick={() => { setEditId(null); setForm(leeresFormular()); }}>
+            <button type="button" className="btn ghost" onClick={leeren}>
               Abbrechen
             </button>
           )}
-          <button className="btn" type="submit">
+          <button className="btn" type="submit" disabled={laeuft}>
             <Icon name={editId != null ? "haken" : "plus"} /> {editId != null ? "Speichern" : "Hinzufügen"}
           </button>
         </div>
       </form>
+
+      {toast && <div className="toast" role="status">{toast}</div>}
     </div>
   );
 }

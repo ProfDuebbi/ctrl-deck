@@ -7,8 +7,16 @@ import { Icon } from "./Icon";
 // --- Dialog-Verhalten (fuer Modal und Bestaetigung gemeinsam) ------------
 
 /**
+ * Offene Dialoge, der oberste zuletzt. Tasten gehen nur an ihn: Frueher hoerte
+ * jeder Dialog selbst auf Escape, und eine Rueckfrage nahm beim Abbrechen den
+ * Dialog darunter gleich mit — samt allem, was darin eingegeben war.
+ */
+const offeneDialoge: ((e: KeyboardEvent) => void)[] = [];
+const tasteVerteilen = (e: KeyboardEvent) => offeneDialoge[offeneDialoge.length - 1]?.(e);
+
+/**
  * Macht aus einem Kasten einen richtigen Dialog:
- * - Escape schliesst
+ * - Escape schliesst, und zwar nur den obersten
  * - der Fokus springt beim Oeffnen hinein und beim Schliessen dorthin zurueck,
  *   wo er herkam
  * - Tab laeuft im Kreis, statt hinter den Dialog auf die Seite zu wandern
@@ -16,14 +24,18 @@ import { Icon } from "./Icon";
  * Ohne das ist ein Overlay fuer Tastatur- und Screenreader-Nutzung eine
  * Sackgasse: man tabbt in eine Seite, die man gar nicht sehen kann.
  */
-function useDialog(ref: RefObject<HTMLElement>, onClose: () => void) {
+export function useDialog(ref: RefObject<HTMLElement>, onClose: () => void) {
   // In einer Ref, damit der Effekt nicht bei jedem Render neu aufgesetzt wird.
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
-  useEffect(() => {
-    const vorher = document.activeElement as HTMLElement | null;
+  // Schon beim ersten Zeichnen gemerkt: Traegt ein Feld im Dialog `autoFocus`,
+  // hat es den Fokus, bevor der Effekt unten laeuft — und der Rueckweg fuehrte
+  // zu einem Feld, das es nach dem Schliessen nicht mehr gibt.
+  const vorher = useRef<Element | null>(null);
+  vorher.current ??= document.activeElement;
 
+  useEffect(() => {
     const box = ref.current;
     const fokussierbare = () =>
       Array.from(
@@ -47,21 +59,42 @@ function useDialog(ref: RefObject<HTMLElement>, onClose: () => void) {
       if (liste.length === 0) return;
       const erster = liste[0];
       const letzter = liste[liste.length - 1];
-      if (e.shiftKey && document.activeElement === erster) {
+      const jetzt = document.activeElement;
+      // Nach einem Klick ins Leere liegt der Fokus auf dem Kasten selbst oder
+      // ausserhalb — auch von dort geht es in den Kreis, nicht auf die Seite.
+      const nichtImKreis = jetzt === box || !box?.contains(jetzt);
+      if (e.shiftKey && (jetzt === erster || nichtImKreis)) {
         e.preventDefault();
         letzter.focus();
-      } else if (!e.shiftKey && document.activeElement === letzter) {
+      } else if (!e.shiftKey && (jetzt === letzter || nichtImKreis)) {
         e.preventDefault();
         erster.focus();
       }
     };
 
-    document.addEventListener("keydown", onKey);
+    if (offeneDialoge.length === 0) document.addEventListener("keydown", tasteVerteilen);
+    offeneDialoge.push(onKey);
     return () => {
-      document.removeEventListener("keydown", onKey);
-      vorher?.focus?.();
+      offeneDialoge.splice(offeneDialoge.indexOf(onKey), 1);
+      if (offeneDialoge.length === 0) document.removeEventListener("keydown", tasteVerteilen);
+      if (vorher.current instanceof HTMLElement && vorher.current.isConnected) vorher.current.focus();
     };
   }, [ref]);
+}
+
+// --- Kurze Meldung in der Ecke -------------------------------------------
+
+/** Ein Satz, der von selbst wieder verschwindet. Der naechste loest ihn ab. */
+export function useMeldung(dauer = 3500): [string | null, (satz: string) => void] {
+  const [satz, setSatz] = useState<string | null>(null);
+  const uhr = useRef<ReturnType<typeof setTimeout>>();
+  useEffect(() => () => clearTimeout(uhr.current), []);
+  const melde = useCallback((neu: string) => {
+    clearTimeout(uhr.current);
+    setSatz(neu);
+    uhr.current = setTimeout(() => setSatz(null), dauer);
+  }, [dauer]);
+  return [satz, melde];
 }
 
 // --- Bestaetigungs-Dialog (ersetzt das native confirm) -------------------

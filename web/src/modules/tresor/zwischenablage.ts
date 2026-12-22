@@ -38,10 +38,15 @@ export async function kopiereFluechtig(text: string): Promise<void> {
   uhr = window.setTimeout(() => void leeren(), FRIST_MS);
 }
 
-/** Sofort leeren — beim Sperren hat der Wert dort nichts mehr verloren. */
+/**
+ * Sofort leeren — beim Sperren hat der Wert dort nichts mehr verloren.
+ *
+ * Nur, solange noch etwas aus dem Tresor darin liegen kann. Sonst verloere,
+ * wer bloss sperrt, was er gerade anderswo kopiert hat.
+ */
 export function zwischenablageLeeren(): void {
+  if (uhr === undefined) return;
   window.clearTimeout(uhr);
-  uhr = undefined;
   void leeren();
 }
 

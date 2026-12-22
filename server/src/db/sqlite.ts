@@ -14,16 +14,8 @@ import type { Ergebnis, Treiber, Wert, Zeile } from "./schnittstelle.js";
  * Messbares und erspart dem restlichen Programm zwei Fassungen von allem.
  */
 
-/**
- * Markiert den Aufrufbaum innerhalb einer Transaktion.
- *
- * Ohne das wuerde sich die Klammer selbst aussperren: `transaktion()` haelt die
- * Sperre, waehrend `arbeit()` laeuft — und jede Anweisung AUS dieser Arbeit
- * heraus wuerde auf eben diese Sperre warten. `AsyncLocalStorage` traegt die
- * Markierung durch alle `await` hindurch mit, sodass die eigene Arbeit
- * durchgelassen und alles Fremde angehalten wird.
- */
-const drinnen = new AsyncLocalStorage<true>();
+/** Wer die Sperre haelt, und ob er schon in einer Transaktion steckt. */
+interface Inhaber { inTransaktion: boolean }
 
 export class SqliteTreiber implements Treiber {
   readonly art = "sqlite" as const;
@@ -31,6 +23,7 @@ export class SqliteTreiber implements Treiber {
   readonly bezeichnung: string;
 
   private db: DatabaseSync;
+  private offen = true;
   /**
    * Vorbereitete Anweisungen, nach ihrem SQL abgelegt.
    *
@@ -42,6 +35,17 @@ export class SqliteTreiber implements Treiber {
   private vorbereitet = new Map<string, StatementSync>();
   /** Laeuft gerade eine Transaktion? Dann wartet alles Fremde. */
   private klammer: Promise<void> | null = null;
+  private inhaber: Inhaber | null = null;
+  /**
+   * Markiert den Aufrufbaum dessen, der die Sperre haelt.
+   *
+   * Ohne das wuerde sich die Klammer selbst aussperren: `transaktion()` haelt
+   * die Sperre, waehrend `arbeit()` laeuft — und jede Anweisung AUS dieser
+   * Arbeit heraus wuerde auf eben diese Sperre warten. `AsyncLocalStorage`
+   * traegt die Markierung durch alle `await` hindurch mit, sodass die eigene
+   * Arbeit durchgelassen und alles Fremde angehalten wird.
+   */
+  private marke = new AsyncLocalStorage<Inhaber>();
 
   constructor(datei: string) {
     this.datei = datei;
@@ -51,8 +55,14 @@ export class SqliteTreiber implements Treiber {
   }
 
   private einstellen(): void {
+    // Zuerst: Schreibt kurz ein zweites Programm (`npm run passwort-neu`), wird
+    // gewartet statt sofort „database is locked" gemeldet.
+    this.db.exec("PRAGMA busy_timeout = 2000;");
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
+    // Geloeschtes wirklich ueberschreiben. Ohne das stuende eine Notiz, die
+    // nachtraeglich verschluesselt wurde, im Klartext weiter in der Datei.
+    this.db.exec("PRAGMA secure_delete = ON;");
   }
 
   private stmt(sql: string): StatementSync {
@@ -64,92 +74,149 @@ export class SqliteTreiber implements Treiber {
     return s;
   }
 
-  /** Wartet, bis eine fremde Transaktion durch ist. Die eigene laeuft durch. */
-  private async freieBahn(): Promise<void> {
-    if (drinnen.getStore()) return;
-    while (this.klammer) await this.klammer;
+  /** Gehoert dieser Aufruf zu dem, der die Sperre gerade haelt? */
+  private eigene(): boolean {
+    return this.inhaber !== null && this.marke.getStore() === this.inhaber;
   }
 
-  async alle<T = Zeile>(sql: string, werte: Wert[] = []): Promise<T[]> {
-    await this.freieBahn();
-    return this.stmt(sql).all(...(werte as never[])) as T[];
+  /**
+   * Fuehrt `tu` aus, sobald keine fremde Transaktion laeuft.
+   *
+   * Zwischen der Pruefung und `tu()` steht absichtlich KEIN `await`. Vorher
+   * wartete eine eigene Funktion die Sperre ab, und in dem einen Schritt bis
+   * zur Rueckkehr konnte schon die naechste Transaktion begonnen haben — der
+   * Schreibzugriff geriet hinein und verschwand mit deren ROLLBACK, obwohl er
+   * als gespeichert gemeldet war.
+   */
+  private async anDerReihe<T>(tu: () => T): Promise<T> {
+    while (this.klammer && !this.eigene()) await this.klammer;
+    return tu();
   }
 
-  async eine<T = Zeile>(sql: string, werte: Wert[] = []): Promise<T | undefined> {
-    await this.freieBahn();
-    return this.stmt(sql).get(...(werte as never[])) as T | undefined;
+  alle<T = Zeile>(sql: string, werte: Wert[] = []): Promise<T[]> {
+    return this.anDerReihe(() => this.stmt(sql).all(...(werte as never[])) as T[]);
   }
 
-  async schreibe(sql: string, werte: Wert[] = []): Promise<Ergebnis> {
-    await this.freieBahn();
-    const info = this.stmt(sql).run(...(werte as never[]));
-    return { id: Number(info.lastInsertRowid ?? 0), zeilen: Number(info.changes ?? 0) };
+  eine<T = Zeile>(sql: string, werte: Wert[] = []): Promise<T | undefined> {
+    return this.anDerReihe(() => this.stmt(sql).get(...(werte as never[])) as T | undefined);
   }
 
-  async exec(sql: string): Promise<void> {
-    await this.freieBahn();
-    // `exec` kann das Schema aendern; eine gespeicherte Anweisung auf eine
-    // Tabelle, die es gerade nicht mehr in dieser Form gibt, waere danach
-    // Schrott. Nach jeder Schema-Aenderung also von vorn.
-    this.vorbereitet.clear();
-    this.db.exec(sql);
+  schreibe(sql: string, werte: Wert[] = []): Promise<Ergebnis> {
+    return this.anDerReihe(() => {
+      const info = this.stmt(sql).run(...(werte as never[]));
+      return { id: Number(info.lastInsertRowid ?? 0), zeilen: Number(info.changes ?? 0) };
+    });
+  }
+
+  exec(sql: string): Promise<void> {
+    return this.anDerReihe(() => {
+      // `exec` kann das Schema aendern; eine gespeicherte Anweisung auf eine
+      // Tabelle, die es gerade nicht mehr in dieser Form gibt, waere danach
+      // Schrott. Nach jeder Schema-Aenderung also von vorn.
+      this.vorbereitet.clear();
+      this.db.exec(sql);
+    });
   }
 
   async transaktion<T>(arbeit: () => Promise<T>): Promise<T> {
     // Schon in einer Klammer? Dann gehoert die Arbeit mit hinein. Verschachtelte
     // Transaktionen brauechten Sicherungspunkte (SAVEPOINT) — das waere Aufwand
     // fuer einen Fall, den dieses Programm nicht hat.
-    if (drinnen.getStore()) return arbeit();
+    if (this.eigene() && this.inhaber!.inTransaktion) return arbeit();
 
-    while (this.klammer) await this.klammer;
-    let loesen!: () => void;
-    this.klammer = new Promise<void>((r) => { loesen = r; });
-    try {
+    return this.exklusiv(async () => {
+      const ich = this.inhaber!;
       this.db.exec("BEGIN");
+      ich.inTransaktion = true;
       try {
-        const ergebnis = await drinnen.run(true, arbeit);
+        const ergebnis = await arbeit();
         this.db.exec("COMMIT");
         return ergebnis;
       } catch (fehler) {
         try { this.db.exec("ROLLBACK"); } catch { /* schon zurueckgerollt */ }
         throw fehler;
+      } finally {
+        ich.inTransaktion = false;
       }
+    });
+  }
+
+  /**
+   * Haelt alles Fremde an, OHNE eine Transaktion zu oeffnen.
+   *
+   * Fuer Arbeiten, bei denen niemand dazwischenreden darf, die aber selbst
+   * keine Transaktion vertragen: `VACUUM INTO` und der Austausch der Datei beim
+   * Zurueckspielen. Transaktionen innerhalb der Arbeit sind erlaubt.
+   */
+  async exklusiv<T>(arbeit: () => Promise<T>): Promise<T> {
+    if (this.eigene()) return arbeit();
+
+    while (this.klammer) await this.klammer;
+    let loesen!: () => void;
+    this.klammer = new Promise<void>((r) => { loesen = r; });
+    const ich: Inhaber = { inTransaktion: false };
+    this.inhaber = ich;
+    try {
+      return await this.marke.run(ich, arbeit);
     } finally {
+      this.inhaber = null;
       this.klammer = null;
       loesen();
     }
   }
 
   async schliesse(): Promise<void> {
-    this.vorbereitet.clear();
-    this.db.close();
+    this.zu();
   }
 
   // --- nur fuer den Dateitreiber -----------------------------------------
 
   /**
-   * Schreibt das WAL in die Hauptdatei zurueck.
+   * Schreibt einen vollstaendigen Stand der Datenbank nach `ziel`.
    *
-   * Muss vor jedem Kopieren der Datei laufen, sonst fehlt der Kopie alles, was
-   * seit dem letzten Zusammenfuehren nur im `-wal` steht.
+   * Vorher wurde das WAL zusammengefuehrt und die Datei kopiert. Las gerade ein
+   * anderes Programm mit, kam das Zusammenfuehren nicht durch, und der Kopie
+   * fehlte das Neueste, ohne dass es jemand merkte. `VACUUM INTO` liest ueber
+   * die Verbindung und sieht deshalb immer alles. (`sqlite.backup()` koennte
+   * das auch, gibt es aber erst seit Node 22.16.)
    */
-  async checkpoint(): Promise<void> {
-    await this.freieBahn();
-    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+  kopiereNach(ziel: string): Promise<void> {
+    return this.anDerReihe(() => { this.db.prepare("VACUUM INTO ?").run(ziel); });
+  }
+
+  /** Schreibt die Datei neu, ohne die Reste geloeschter Eintraege. */
+  raeumeAuf(): Promise<void> {
+    return this.anDerReihe(() => {
+      this.vorbereitet.clear();
+      this.db.exec("VACUUM;");
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    });
+  }
+
+  /**
+   * Fuehrt das WAL zusammen und leert es. Klappt das gerade nicht, weil jemand
+   * mitliest, geschieht es beim naechsten Mal — verlassen darf sich darauf
+   * niemand.
+   */
+  checkpoint(): Promise<void> {
+    return this.anDerReihe(() => { this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);"); });
   }
 
   /**
    * Schliesst die Datei und oeffnet sie danach neu — der Weg, auf dem eine
    * Wiederherstellung die Datei unter der laufenden Verbindung austauscht.
-   * Der Aufrufer tauscht sie zwischen `zu()` und `auf()`.
+   * Der Aufrufer tauscht sie zwischen `zu()` und `auf()` und haelt dabei mit
+   * `exklusiv()` alle anderen an.
    */
-  async zu(): Promise<void> {
+  zu(): void {
     this.vorbereitet.clear();
-    this.db.close();
+    if (this.offen) this.db.close();
+    this.offen = false;
   }
 
-  async auf(): Promise<void> {
+  auf(): void {
     this.db = new DatabaseSync(this.datei);
+    this.offen = true;
     this.einstellen();
   }
 }

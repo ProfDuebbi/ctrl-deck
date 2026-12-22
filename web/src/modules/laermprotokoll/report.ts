@@ -1,4 +1,5 @@
 import type { OwnEntry, ForeignEntry } from "./api";
+import { heuteLokal } from "../../core/eingabe";
 
 const WEEKDAYS_LONG = ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"];
 
@@ -6,9 +7,10 @@ function esc(s: string | null | undefined): string {
   return String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
 }
 
+/** „22.12.2026". Was kein Datum ist, geht maskiert durch — auch das landet im HTML. */
 function fmtDate(iso: string): string {
-  const [y, m, d] = iso.split("-");
-  return `${d}.${m}.${y}`;
+  const t = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  return t ? `${t[3]}.${t[2]}.${t[1]}` : esc(iso);
 }
 
 function fmtDur(min: number): string {
@@ -59,14 +61,16 @@ export interface Beteiligte {
   vermieter: string;
 }
 
-export function generateReport(
+/** Der fertige Bericht als HTML — getrennt vom Oeffnen, damit er pruefbar bleibt. */
+export function berichtHtml(
   own: OwnEntry[],
   foreign: ForeignEntry[],
   range: ReportRange,
-  beteiligte: Beteiligte
-): boolean {
+  beteiligte: Beteiligte,
+  heute = heuteLokal()
+): string {
   const inRange = (d: string) => (!range.from || d >= range.from) && (!range.to || d <= range.to);
-  const ownF = own.filter((r) => inRange(r.datum)).sort((a, b) => a.datum.localeCompare(b.datum));
+  const ownF = own.filter((r) => inRange(r.datum)).sort((a, b) => a.datum.localeCompare(b.datum) || (a.start ?? "").localeCompare(b.start ?? ""));
   const forF = foreign.filter((r) => inRange(r.datum)).sort((a, b) => a.datum.localeCompare(b.datum) || (a.uhrzeit ?? "").localeCompare(b.uhrzeit ?? ""));
 
   // Auswertung Fremdgeraeusche
@@ -103,7 +107,7 @@ export function generateReport(
     ? `${range.from ? fmtDate(range.from) : "Beginn"} – ${range.to ? fmtDate(range.to) : "heute"}`
     : "gesamter erfasster Zeitraum";
 
-  const html = `<!doctype html>
+  return `<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><title>Lärmprotokoll – Bericht</title>
 <style>
   @page { size: A4; margin: 18mm 16mm; }
@@ -140,7 +144,7 @@ export function generateReport(
 <div class="toolbar"><button onclick="window.print()">Als PDF speichern / Drucken</button></div>
 <div class="doc">
   <h1>Lärm­protokoll – <span class="accent">Beweis­dokumentation</span></h1>
-  <div class="muted">Erstellt am ${fmtDate(new Date().toISOString().slice(0, 10))} · CTRL·DECK</div>
+  <div class="muted">Erstellt am ${fmtDate(heute)} · CTRL·DECK</div>
 
   <div class="kopf">
     ${beteiligte.mieter ? `<div><b>Mieter:</b> ${esc(beteiligte.mieter)}</div>` : ""}
@@ -200,7 +204,15 @@ export function generateReport(
   <div class="foot">Dieses Dokument wurde automatisch aus dem privaten CTRL·DECK-Dashboard erstellt. Die Einträge beruhen auf eigenen Beobachtungen und Aufzeichnungen.</div>
 </div>
 </body></html>`;
+}
 
+export function generateReport(
+  own: OwnEntry[],
+  foreign: ForeignEntry[],
+  range: ReportRange,
+  beteiligte: Beteiligte
+): boolean {
+  const html = berichtHtml(own, foreign, range, beteiligte);
   const blob = new Blob([html], { type: "text/html" });
   const url = URL.createObjectURL(blob);
   const w = window.open(url, "_blank");

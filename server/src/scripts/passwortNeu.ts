@@ -75,7 +75,8 @@ async function main() {
   }
 
   await setzePasswort(neu);
-  console.log("\n  Erledigt. Beim nächsten Aufruf im Browser gilt das neue Passwort.\n");
+  console.log("\n  Erledigt. Beim nächsten Aufruf im Browser gilt das neue Passwort.");
+  console.log("  Eine Sperre nach zu vielen Fehlversuchen ist damit aufgehoben.\n");
   process.exit(0);
 }
 

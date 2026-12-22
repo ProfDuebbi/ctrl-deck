@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { api, meldeAbmeldungAn } from "./api";
+import { api, fehlerText, meldeAbmeldungAn } from "./api";
 import { Icon } from "./Icon";
+import { useOrtssuche, type Ort } from "./ortssuche";
+import { beobachteVerbindung } from "./verbindung";
 
 /**
  * Die Tuer vor dem Dashboard.
@@ -16,35 +18,58 @@ interface Status {
   angemeldet: boolean;
 }
 
-interface Ort {
-  label: string;
-  lat: number;
-  lon: number;
-  land: string;
-  einwohner: number | null;
-}
-
-/** Fehlertext aus einer Antwort holen — der Server erklaert dort im Klartext. */
-async function fehlerText(res: Response, ersatz: string): Promise<string> {
-  try {
-    const d = await res.json();
-    return typeof d?.error === "string" ? d.error : ersatz;
-  } catch {
-    return ersatz;
-  }
-}
+/** Pause zwischen zwei Versuchen, solange der Server beim Start nicht antwortet. */
+const NOCHMAL_MS = 3000;
 
 export function Tuer({ children }: { children: React.ReactNode }) {
   const [status, setStatus] = useState<Status | null>(null);
+  const [versuch, setVersuch] = useState(0);
+  const [fehler, setFehler] = useState<string | null>(null);
 
   useEffect(() => {
-    api<Status>("/auth/status").then(setStatus).catch(() => setStatus(null));
     // Weist der Server irgendwann eine Anfrage ab, faellt die Tuer wieder zu.
     meldeAbmeldungAn(() => setStatus((s) => (s ? { ...s, angemeldet: false } : s)));
-    return () => meldeAbmeldungAn(null);
+    const aufhoeren = beobachteVerbindung();
+    return () => { aufhoeren(); meldeAbmeldungAn(null); };
   }, []);
 
-  if (!status) return <div className="tuer-warten">CTRL·DECK startet…</div>;
+  // So lange fragen, bis eine Antwort kommt: Beim Hochfahren ist das Fenster
+  // oft schneller da als der Server.
+  useEffect(() => {
+    let beendet = false;
+    let uhr: ReturnType<typeof setTimeout> | undefined;
+    const weiter = () => {
+      if (!document.hidden) return setVersuch((v) => v + 1);
+      document.addEventListener("visibilitychange", weiter, { once: true });
+    };
+    api<Status>("/auth/status")
+      .then((s) => { if (!beendet) { setFehler(null); setStatus(s); } })
+      .catch((e) => {
+        if (beendet) return;
+        setFehler(e instanceof Error ? e.message : "Der Server antwortet nicht.");
+        uhr = setTimeout(weiter, NOCHMAL_MS);
+      });
+    return () => {
+      beendet = true;
+      clearTimeout(uhr);
+      document.removeEventListener("visibilitychange", weiter);
+    };
+  }, [versuch]);
+
+  if (!status)
+    return (
+      <div className="tuer-warten" role="status">
+        {fehler === null ? "CTRL·DECK startet…" : (
+          <div className="tuer-ausfall">
+            <strong><Icon name="warnung" /> {fehler}</strong>
+            <span>
+              CTRL·DECK versucht es von selbst weiter. Läuft der Server nicht mehr, starte ihn im
+              Projektordner mit <code>npm run dev</code>.
+            </span>
+          </div>
+        )}
+      </div>
+    );
 
   if (!status.eingerichtet)
     return <Ersteinrichtung onFertig={() => setStatus({ eingerichtet: true, angemeldet: true })} />;
@@ -139,24 +164,10 @@ function Ersteinrichtung({ onFertig }: { onFertig: () => void }) {
   const [passwort, setPasswort] = useState("");
   const [nochmal, setNochmal] = useState("");
   const [suche, setSuche] = useState("");
-  const [treffer, setTreffer] = useState<Ort[] | null>(null);
   const [ort, setOrt] = useState<Ort | null>(null);
+  const { treffer, fehler: suchFehler } = useOrtssuche(suche, ort === null);
   const [fehler, setFehler] = useState<string | null>(null);
   const [laeuft, setLaeuft] = useState(false);
-
-  // Ortssuche erst, wenn jemand kurz aufhoert zu tippen — sonst eine Anfrage
-  // an Open-Meteo pro Buchstabe.
-  useEffect(() => {
-    const q = suche.trim();
-    if (ort && q === ort.label) return; // Auswahl steht, nicht erneut suchen
-    if (q.length < 2) { setTreffer(null); return; }
-    const t = setTimeout(() => {
-      api<Ort[]>(`/wetter/orte?q=${encodeURIComponent(q)}`)
-        .then(setTreffer)
-        .catch(() => setTreffer([]));
-    }, 350);
-    return () => clearTimeout(t);
-  }, [suche, ort]);
 
   const passwortKurz = passwort !== "" && passwort.length < 8;
   const ungleich = nochmal !== "" && passwort !== nochmal;
@@ -237,6 +248,7 @@ function Ersteinrichtung({ onFertig }: { onFertig: () => void }) {
           </div>
         )}
 
+        {!ort && suchFehler && <span className="tuer-hinweis" role="alert">{suchFehler}</span>}
         {!ort && treffer !== null && (
           <div className="tuer-treffer">
             {treffer.length === 0 && <span className="tuer-hinweis">Nichts gefunden.</span>}
@@ -245,7 +257,7 @@ function Ersteinrichtung({ onFertig }: { onFertig: () => void }) {
                 type="button"
                 key={`${o.lat},${o.lon}`}
                 className="tuer-treffer-zeile"
-                onClick={() => { setOrt(o); setSuche(o.label); setTreffer(null); }}
+                onClick={() => { setOrt(o); setSuche(o.label); }}
               >
                 <span>{o.label}</span>
                 {o.einwohner ? <span className="tuer-treffer-neben">{o.einwohner.toLocaleString("de-DE")} Ew.</span> : null}

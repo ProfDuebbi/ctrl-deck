@@ -1,7 +1,7 @@
 import { Fragment } from "react";
 import { Szene } from "./Szene";
 import { useRest } from "./useRest";
-import { fortschritt, marken, zwei, TERMIN_TEXT } from "./countdown";
+import { fortschritt, marken, tageSeitZiel, zwei, TERMIN_TEXT } from "./countdown";
 import "./gta6.css";
 
 /*
@@ -24,6 +24,7 @@ export function View() {
   const r = useRest();
   const anteil = fortschritt();
   const stufen = marken(r.tage);
+  const seit = tageSeitZiel();
 
   return (
     <div className="gta">
@@ -36,9 +37,13 @@ export function View() {
 
           {r.vorbei ? (
             <div className="gta-fertig">
-              <span className="gta-fertig-titel">Es ist so weit.</span>
+              <span className="gta-fertig-titel">
+                {seit === 0 ? "Heute" : seit === 1 ? "Seit einem Tag" : `Seit ${seit} Tagen`}
+              </span>
               <span className="gta-fertig-note">
-                Der {TERMIN_TEXT} ist da. Bis später, ich bin dann in Leonida.
+                {seit === 0
+                  ? `Heute ist der ${TERMIN_TEXT}.`
+                  : `Gezählt ab dem ${TERMIN_TEXT}.`}
               </span>
             </div>
           ) : (

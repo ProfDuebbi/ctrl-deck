@@ -1,5 +1,5 @@
 import { useRest } from "./useRest";
-import { naechsteMarke, zwei } from "./countdown";
+import { naechsteMarke, tageSeitZiel, zwei, TERMIN_TEXT } from "./countdown";
 import "./gta6.css";
 
 /*
@@ -16,12 +16,14 @@ export function Tile() {
   const r = useRest();
 
   if (r.vorbei) {
+    const seit = tageSeitZiel();
     return (
       <div className="gta-kachel">
         <div className="gta-kachel-oben">
-          <span className="gta-kachel-tage">Heute</span>
+          <span className="gta-kachel-tage">{seit === 0 ? "Heute" : seit}</span>
+          {seit > 0 && <span className="gta-kachel-einheit">{seit === 1 ? "Tag" : "Tage"}</span>}
         </div>
-        <span className="gta-kachel-note">Es ist so weit.</span>
+        <span className="gta-kachel-note">{seit === 0 ? TERMIN_TEXT : `seit dem ${TERMIN_TEXT}`}</span>
       </div>
     );
   }

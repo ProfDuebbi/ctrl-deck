@@ -14,7 +14,7 @@ import { View } from "./View";
 export const gta6Module: DashboardModule = {
   id: "gta6",
   title: "GTA VI",
-  description: "Wie lange noch. Countdown bis zum 19. November 2026.",
+  description: "Der 19. November 2026, in Tagen gezählt.",
   icon: "wecker",
   accent: "pink",
   Tile,

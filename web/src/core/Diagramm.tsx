@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Icon } from "./Icon";
 import {
-  achse, formatWert, glatterPfad, mehrereJahre, monatsLabel, useMasse,
+  achse, beschriftete, formatWert, glatterPfad, mehrereJahre, monatsLabel, schrittweite, useMasse, veraenderung,
   type Diagramm as Daten, type Messpunkt,
 } from "./diagramme";
 
@@ -59,21 +59,6 @@ function textLage(x: number, breite: number, laenge: number) {
   return { x, anchor: "middle" as const };
 }
 
-/**
- * Welche x-Punkte bekommen eine Beschriftung?
- *
- * Jeder `schritt`-te — und der letzte nur dann, wenn er nicht in den
- * vorletzten hineinläuft. Sonst stand dort „Jul 26Aug 26" übereinander.
- */
-function beschriftete(anzahl: number, schritt: number): Set<number> {
-  const raus = new Set<number>();
-  for (let i = 0; i < anzahl; i += schritt) raus.add(i);
-  const letzter = anzahl - 1;
-  const groesster = Math.max(...raus);
-  if (letzter - groesster >= Math.max(1, Math.ceil(schritt * 0.6))) raus.add(letzter);
-  return raus;
-}
-
 /** Kurzinfo am Mauszeiger. Sie ergänzt die Werte, sie ersetzt sie nie. */
 function Kurzinfo({ x, y, zeilen, titel }: { x: number; y: number; titel: string; zeilen: { name: string; wert: string; farbe: string }[] }) {
   return (
@@ -88,15 +73,6 @@ function Kurzinfo({ x, y, zeilen, titel }: { x: number; y: number; titel: string
       ))}
     </div>
   );
-}
-
-/**
- * Wie viele x-Beschriftungen passen nebeneinander, ohne sich zu überlappen?
- * Lieber jede zweite als übereinandergedruckte.
- */
-function schrittweite(anzahl: number, breite: number, proLabel = 44): number {
-  const passt = Math.max(1, Math.floor(breite / proLabel));
-  return Math.ceil(anzahl / passt);
 }
 
 // --- Zeitreihe -------------------------------------------------------------
@@ -123,7 +99,7 @@ function Verlauf({ daten, lauf }: { daten: Daten; lauf: string }) {
 
   const linie = glatterPfad(punkte.map((p, i) => ({ x: xVon(i), y: yVon(p.y) })));
   const flaeche = `${linie} L${xVon(punkte.length - 1).toFixed(1)},${boden} L${xVon(0).toFixed(1)},${boden} Z`;
-  const marken = beschriftete(punkte.length, schrittweite(punkte.length, innenB));
+  const marken = beschriftete(punkte, schrittweite(punkte.length, innenB));
 
   return (
     <div className="dg-flaeche" ref={ref}>
@@ -132,7 +108,7 @@ function Verlauf({ daten, lauf }: { daten: Daten; lauf: string }) {
           className="dg-svg"
           viewBox={`0 0 ${breite} ${plotH + PAD_B}`}
           role="img"
-          aria-label={`${daten.titel} — ${punkte.length} Monate`}
+          aria-label={`${daten.titel} — ${punkte.length} Werte, ${monatsLabel(punkte[0].x, true)} bis ${monatsLabel(punkte[punkte.length - 1].x, true)}`}
           tabIndex={0}
           onMouseLeave={() => setZeiger(null)}
           onBlur={() => setZeiger(null)}
@@ -170,7 +146,7 @@ function Verlauf({ daten, lauf }: { daten: Daten; lauf: string }) {
             const text = monatsLabel(p.x, jahre);
             const lage = textLage(xVon(i), breite, text.length);
             return (
-              <text className="dg-achse" key={p.x} x={lage.x} y={plotH + 16} textAnchor={lage.anchor}>
+              <text className="dg-achse" key={i} x={lage.x} y={plotH + 16} textAnchor={lage.anchor}>
                 {text}
               </text>
             );
@@ -216,8 +192,8 @@ function Balken({ daten, lauf }: { daten: Daten; lauf: string }) {
 
   return (
     <ul className="dg-balken" key={lauf}>
-      {reihe.punkte.map((p) => (
-        <li className="dg-balken-zeile" key={p.x}>
+      {reihe.punkte.map((p, i) => (
+        <li className="dg-balken-zeile" key={i}>
           <span className="dg-balken-name" title={p.x}>{p.x}</span>
           <span className="dg-balken-spur">
             <span
@@ -266,7 +242,7 @@ function Spiegel({ daten, lauf }: { daten: Daten; lauf: string }) {
   const balkenB = Math.max(3, Math.min(26, spalte - 6));
   const xVon = (i: number) => PAD_L + spalte * i + spalte / 2;
   const hoeheVon = (v: number) => (v / skala.max) * halb;
-  const marken = beschriftete(punkte.length, schrittweite(punkte.length, innenB));
+  const marken = beschriftete(punkte, schrittweite(punkte.length, innenB));
 
   const werte = (i: number) => [
     { name: oben.name, wert: formatWert(oben.punkte[i]?.y ?? 0, daten.einheit), farbe: farbeVon(oben) },
@@ -317,7 +293,7 @@ function Spiegel({ daten, lauf }: { daten: Daten; lauf: string }) {
             {punkte.map((p, i) => {
               const runter = unten.punkte[i]?.y ?? 0;
               return (
-                <g key={p.x} className={zeiger === i ? "dg-hell" : undefined}>
+                <g key={i} className={zeiger === i ? "dg-hell" : undefined}>
                   <rect
                     className={`dg-saeule ton-${farbeVon(oben)}`}
                     x={xVon(i) - balkenB / 2} y={mitte - hoeheVon(p.y)}
@@ -342,7 +318,7 @@ function Spiegel({ daten, lauf }: { daten: Daten; lauf: string }) {
             const text = monatsLabel(p.x, jahre);
             const lage = textLage(xVon(i), breite, text.length);
             return (
-              <text className="dg-achse" key={p.x} x={lage.x} y={plotH + 16} textAnchor={lage.anchor}>
+              <text className="dg-achse" key={i} x={lage.x} y={plotH + 16} textAnchor={lage.anchor}>
                 {text}
               </text>
             );
@@ -379,7 +355,7 @@ function Tabelle({ daten }: { daten: Daten }) {
         </thead>
         <tbody>
           {x.map((label, i) => (
-            <tr key={label}>
+            <tr key={i}>
               <th scope="row">{zeitreihe ? monatsLabel(label, true) : label}</th>
               {daten.reihen.map((r) => (
                 <td key={r.id}>{formatWert(r.punkte[i]?.y ?? 0, daten.einheit)}</td>
@@ -390,41 +366,6 @@ function Tabelle({ daten }: { daten: Daten }) {
       </table>
     </div>
   );
-}
-
-// --- Veränderung -----------------------------------------------------------
-
-/**
- * Letzter VOLLER Monat gegen den davor.
- *
- * Der laufende Monat bleibt außen vor: am 6. August gegen den ganzen Juli zu
- * rechnen ergäbe immer einen Absturz. Verglichen wird also Juli gegen Juni.
- *
- * Die Angabe ist FARBLICH NEUTRAL, und das ist eine Entscheidung: „mehr" ist
- * je nach Modul gut (erledigte Aufgaben), schlecht (fremde Vorfälle) oder
- * weder noch (erfasste Zeit). Ein grüner Pfeil an einer steigenden Lärmkurve
- * wäre schlicht gelogen. Der Pfeil sagt die Richtung, die Bewertung bleibt
- * beim Leser — Regel 3 sagt, Farbe bedeutet etwas, also färben wir nichts,
- * was wir nicht wissen.
- */
-function veraenderung(daten: Daten, laufenderMonat: string) {
-  if (daten.form === "balken") return null;
-
-  // Beim Spiegel zählt der Saldo, nicht eine der beiden Richtungen.
-  const werte: Messpunkt[] =
-    daten.form === "spiegel" && daten.reihen.length > 1
-      ? daten.reihen[0].punkte.map((p, i) => ({ x: p.x, y: p.y - (daten.reihen[1].punkte[i]?.y ?? 0) }))
-      : daten.reihen[0].punkte;
-
-  const voll = werte[werte.length - 1]?.x === laufenderMonat ? werte.slice(0, -1) : werte;
-  if (voll.length < 2) return null;
-  const jetzt = voll[voll.length - 1];
-  const davor = voll[voll.length - 2];
-  // Prozent von null ist keine Zahl, sondern eine Division durch null.
-  if (davor.y === 0) return null;
-  const prozent = Math.round(((jetzt.y - davor.y) / Math.abs(davor.y)) * 100);
-  if (prozent === 0) return null;
-  return { prozent, jetzt, davor };
 }
 
 // --- Die Karte -------------------------------------------------------------

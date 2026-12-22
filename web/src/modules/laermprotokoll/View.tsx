@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { lp, minutesBetween, type OwnEntry, type ForeignEntry, type Beteiligte } from "./api";
+import { lp, type OwnEntry, type ForeignEntry, type Beteiligte } from "./api";
 import { useConfirm, Modal } from "../../core/ui";
+import { useAktion } from "../../core/aktion";
 import { generateReport } from "./report";
 import { Stats } from "./Stats";
 import { Icon } from "../../core/Icon";
@@ -63,6 +64,7 @@ export function View() {
     setToast(m);
     setTimeout(() => setToast(null), 3500);
   };
+  const { laeuft, ausfuehren } = useAktion(flash);
 
   const reloadOwn = () => lp.listOwn().then(setOwn);
   const reloadForeign = () => lp.listForeign().then(setForeign);
@@ -73,19 +75,18 @@ export function View() {
   }, []);
 
   // --- Eigenes Protokoll ---------------------------------------------------
+  const leereOwn = () => { setOwnEditId(null); setOwnForm({ ...emptyOwn }); };
+
   async function submitOwn(e: React.FormEvent) {
     e.preventDefault();
     if (!ownForm.datum) return flash("Bitte ein Datum angeben.");
-    const payload = {
-      ...ownForm,
-      dauer_min: minutesBetween(ownForm.start || null, ownForm.ende || null),
-    };
-    if (ownEditId != null) await lp.updateOwn(ownEditId, payload);
-    else await lp.createOwn(payload);
-    setOwnForm({ ...emptyOwn });
-    setOwnEditId(null);
-    await reloadOwn();
-    flash(ownEditId != null ? "Eintrag aktualisiert." : "Eintrag gespeichert.");
+    await ausfuehren(async () => {
+      if (ownEditId != null) await lp.updateOwn(ownEditId, ownForm);
+      else await lp.createOwn(ownForm);
+      leereOwn();
+      await reloadOwn();
+      flash(ownEditId != null ? "Eintrag aktualisiert." : "Eintrag gespeichert.");
+    });
   }
 
   function editOwn(r: OwnEntry) {
@@ -104,22 +105,28 @@ export function View() {
   async function delOwn(id: number) {
     const ok = await confirm({ title: "Eintrag löschen", message: "Diesen Eintrag im eigenen Protokoll wirklich löschen?", confirmLabel: "Löschen", danger: true });
     if (!ok) return;
-    await lp.deleteOwn(id);
-    await reloadOwn();
-    flash("Eintrag gelöscht.");
+    await ausfuehren(async () => {
+      await lp.deleteOwn(id);
+      if (ownEditId === id) leereOwn();
+      await reloadOwn();
+      flash("Eintrag gelöscht.");
+    });
   }
 
   // --- Fremdgeräusche ------------------------------------------------------
+  const leereForeign = () => { setForEditId(null); setForForm({ ...emptyForeign }); };
+
   async function submitForeign(e: React.FormEvent) {
     e.preventDefault();
     if (!forForm.datum) return flash("Bitte ein Datum angeben.");
     if (!forForm.verursacher) return flash("Bitte den Verursacher angeben.");
-    if (forEditId != null) await lp.updateForeign(forEditId, forForm);
-    else await lp.createForeign(forForm);
-    setForForm({ ...emptyForeign });
-    setForEditId(null);
-    await reloadForeign();
-    flash(forEditId != null ? "Vorfall aktualisiert." : "Vorfall gespeichert.");
+    await ausfuehren(async () => {
+      if (forEditId != null) await lp.updateForeign(forEditId, forForm);
+      else await lp.createForeign(forForm);
+      leereForeign();
+      await reloadForeign();
+      flash(forEditId != null ? "Vorfall aktualisiert." : "Vorfall gespeichert.");
+    });
   }
 
   function editForeign(r: ForeignEntry) {
@@ -137,17 +144,20 @@ export function View() {
   async function delForeign(id: number) {
     const ok = await confirm({ title: "Vorfall löschen", message: "Diesen dokumentierten Vorfall wirklich löschen?", confirmLabel: "Löschen", danger: true });
     if (!ok) return;
-    await lp.deleteForeign(id);
-    await reloadForeign();
-    flash("Vorfall gelöscht.");
+    await ausfuehren(async () => {
+      await lp.deleteForeign(id);
+      if (forEditId === id) leereForeign();
+      await reloadForeign();
+      flash("Vorfall gelöscht.");
+    });
   }
 
   // --- Export ---------------------------------------------------------------
-  async function doExport() {
+  const doExport = () => ausfuehren(async () => {
     const r = await lp.export();
     flash(`Exportiert nach data\\exports\\ (2 Dateien).`);
     console.log("Export:", r.ownPath, r.forPath);
-  }
+  });
 
   const filterBar = (count: number, total: number) => (
     <div className="filter-bar">
@@ -177,7 +187,7 @@ export function View() {
         </div>
         <div className="toolbar-actions">
           <button className="btn" onClick={openReportDialog}><Icon name="dokument" /> PDF-Bericht</button>
-          <button className="btn ghost" onClick={doExport}><Icon name="export" /> TXT-Export</button>
+          <button className="btn ghost" onClick={doExport} disabled={laeuft}><Icon name="export" /> TXT-Export</button>
         </div>
       </div>
 
@@ -190,9 +200,9 @@ export function View() {
             <input placeholder="Aktivität" value={ownForm.aktivitaet} onChange={(e) => setOwnForm({ ...ownForm, aktivitaet: e.target.value })} />
             <input placeholder="Lautstärke z.B. Stufe 14/44" value={ownForm.lautstaerke} onChange={(e) => setOwnForm({ ...ownForm, lautstaerke: e.target.value })} />
             <input className="wide" placeholder="Bemerkung" value={ownForm.bemerkung} onChange={(e) => setOwnForm({ ...ownForm, bemerkung: e.target.value })} />
-            <button className="btn" type="submit">{ownEditId != null ? "Speichern" : <><Icon name="plus" /> Hinzufügen</>}</button>
+            <button className="btn" type="submit" disabled={laeuft}>{ownEditId != null ? "Speichern" : <><Icon name="plus" /> Hinzufügen</>}</button>
             {ownEditId != null && (
-              <button type="button" className="btn ghost" onClick={() => { setOwnEditId(null); setOwnForm({ ...emptyOwn }); }}>Abbrechen</button>
+              <button type="button" className="btn ghost" onClick={leereOwn}>Abbrechen</button>
             )}
           </form>
 
@@ -234,9 +244,9 @@ export function View() {
             <input placeholder="Verursacher z.B. Wohnung oben" value={forForm.verursacher} onChange={(e) => setForForm({ ...forForm, verursacher: e.target.value })} />
             <input placeholder="Art des Lärms" value={forForm.art} onChange={(e) => setForForm({ ...forForm, art: e.target.value })} />
             <input className="wide" placeholder="Bemerkung / Einordnung" value={forForm.bemerkung} onChange={(e) => setForForm({ ...forForm, bemerkung: e.target.value })} />
-            <button className="btn" type="submit">{forEditId != null ? "Speichern" : <><Icon name="plus" /> Hinzufügen</>}</button>
+            <button className="btn" type="submit" disabled={laeuft}>{forEditId != null ? "Speichern" : <><Icon name="plus" /> Hinzufügen</>}</button>
             {forEditId != null && (
-              <button type="button" className="btn ghost" onClick={() => { setForEditId(null); setForForm({ ...emptyForeign }); }}>Abbrechen</button>
+              <button type="button" className="btn ghost" onClick={leereForeign}>Abbrechen</button>
             )}
           </form>
 

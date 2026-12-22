@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Fehlergrenze } from "./Fehlergrenze";
 import { Icon } from "./Icon";
 import { verschiebe } from "./moduleOrder";
 import { mitUebergang, uebergangsName } from "./bewegung";
@@ -18,10 +19,12 @@ import { farbwinkel } from "../haut/nexus/farbwinkel";
  * nur mit der Maus geht, ist keine.
  */
 export function ModuleGrid({
-  module, geplant, onOeffnen, onReihenfolge,
+  module, geplant, runde, onOeffnen, onReihenfolge,
 }: {
   module: DashboardModule[];
   geplant: PlannedModule[];
+  /** Eine neue Zahl laedt den Inhalt aller Kacheln neu (nach einem Ausfall). */
+  runde: number;
   onOeffnen: (id: string) => void;
   onReihenfolge: (ids: string[]) => void;
 }) {
@@ -127,7 +130,11 @@ export function ModuleGrid({
               </button>
             </h3>
             <p className="card-desc">{m.description}</p>
-            {m.Tile ? <div className="card-body"><m.Tile /></div> : null}
+            {m.Tile ? (
+              <div className="card-body">
+                <Fehlergrenze key={runde} name={m.title} form="kachel"><m.Tile /></Fehlergrenze>
+              </div>
+            ) : null}
           </article>
         ))}
 

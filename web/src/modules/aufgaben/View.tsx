@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { ag, dueLabel, WDH_LABEL, type Task, type Prio, type Wdh } from "./api";
+import { ag, dueLabel, tagText, WDH_LABEL, type Task, type Prio, type Wdh } from "./api";
 import { useConfirm } from "../../core/ui";
+import { useAktion } from "../../core/aktion";
 import { notificationsSupported, notifPermission, requestNotifPermission } from "./notify";
 import { refreshDueCount } from "./dueStore";
 import { Icon } from "../../core/Icon";
@@ -27,6 +28,8 @@ export function View() {
     setToast(m);
     setTimeout(() => setToast(null), 3000);
   };
+  const { laeuft, ausfuehren } = useAktion(flash);
+  const leeren = () => { setEditId(null); setForm(emptyForm()); };
   const reload = () => ag.list().then((t) => { setTasks(t); refreshDueCount(); });
 
   useEffect(() => {
@@ -40,12 +43,13 @@ export function View() {
     e.preventDefault();
     if (!form.titel.trim()) return flash("Bitte einen Titel angeben.");
     if (form.faellig_zeit && !form.faellig_datum) return flash("Uhrzeit ohne Datum ist nicht möglich.");
-    if (editId != null) await ag.update(editId, form);
-    else await ag.create(form);
-    setForm(emptyForm());
-    setEditId(null);
-    await reload();
-    flash(editId != null ? "Aufgabe aktualisiert." : "Aufgabe hinzugefügt.");
+    await ausfuehren(async () => {
+      if (editId != null) await ag.update(editId, form);
+      else await ag.create(form);
+      leeren();
+      await reload();
+      flash(editId != null ? "Aufgabe aktualisiert." : "Aufgabe hinzugefügt.");
+    });
   }
 
   function edit(t: Task) {
@@ -60,23 +64,29 @@ export function View() {
     });
   }
 
-  async function complete(t: Task) {
-    const r = await ag.done(t.id);
+  const complete = (t: Task) => ausfuehren(async () => {
+    const r = await ag.done(t);
+    // Das Formular truege sonst noch den alten Termin und schriebe ihn zurueck.
+    if (editId === t.id) leeren();
     await reload();
-    flash(r.recurred ? `Erledigt — nächster Termin: ${r.next}` : "Aufgabe erledigt.");
-  }
+    if (r.unveraendert) flash("Diese Aufgabe war schon abgehakt.");
+    else flash(r.next ? `Erledigt — nächster Termin: ${tagText(r.next)}` : "Aufgabe erledigt.");
+  });
 
-  async function reopen(id: number) {
+  const reopen = (id: number) => ausfuehren(async () => {
     await ag.reopen(id);
     await reload();
-  }
+  });
 
   async function remove(t: Task) {
     const ok = await confirm({ title: "Aufgabe löschen", message: `„${t.titel}" wirklich löschen?`, confirmLabel: "Löschen", danger: true });
     if (!ok) return;
-    await ag.remove(t.id);
-    await reload();
-    flash("Aufgabe gelöscht.");
+    await ausfuehren(async () => {
+      await ag.remove(t.id);
+      if (editId === t.id) leeren();
+      await reload();
+      flash("Aufgabe gelöscht.");
+    });
   }
 
   async function enableNotifs() {
@@ -92,6 +102,7 @@ export function View() {
       <div className={`task-row ${t.erledigt ? "done" : ""} prio-${t.prioritaet}`} key={t.id}>
         <button
           className={`task-check ${t.erledigt ? "on" : ""}`}
+          disabled={laeuft}
           title={t.erledigt ? "Wieder öffnen" : "Als erledigt markieren"}
           onClick={() => (t.erledigt ? reopen(t.id) : complete(t))}
         >
@@ -143,9 +154,9 @@ export function View() {
           <option value="monatlich">monatlich</option>
         </select>
         <input className="wide" placeholder="Notiz (optional)" value={form.notiz} onChange={(e) => setForm({ ...form, notiz: e.target.value })} />
-        <button className="btn" type="submit">{editId != null ? "Speichern" : <><Icon name="plus" /> Hinzufügen</>}</button>
+        <button className="btn" type="submit" disabled={laeuft}>{editId != null ? "Speichern" : <><Icon name="plus" /> Hinzufügen</>}</button>
         {editId != null && (
-          <button type="button" className="btn ghost" onClick={() => { setEditId(null); setForm(emptyForm()); }}>Abbrechen</button>
+          <button type="button" className="btn ghost" onClick={leeren}>Abbrechen</button>
         )}
       </form>
 

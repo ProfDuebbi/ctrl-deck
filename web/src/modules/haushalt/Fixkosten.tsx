@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  hh, euro, monatsAnteil, datumLabel, vertragsText, heuteLokal, nachDringlichkeit, parseBetrag,
+  hh, euro, monatsAnteil, datumLabel, vertragsText, nachDringlichkeit, alsEingabe,
   INTERVALLE, FRIST_EINHEITEN,
   type Fixkost, type Intervall, type Summary, type FristEinheit,
 } from "./api";
 // Bewusste Modul-Grenzüberschreitung: eine fällige Kündigung soll sich als
 // echte Aufgabe mit Erinnerung eintragen lassen, statt nur hier zu stehen.
 import { ag } from "../aufgaben/api";
+import { useAktion } from "../../core/aktion";
+import { heuteLokal, leseZahl } from "../../core/eingabe";
 import { useConfirm, Modal } from "../../core/ui";
 import { Icon } from "../../core/Icon";
 import { useKategorien, useKonten, auswahlNeuLaden } from "./auswahl";
@@ -58,6 +60,10 @@ export function Fixkosten() {
   const nameRef = useRef<HTMLInputElement>(null);
 
   const flash = (m: string) => { setToast(m); setTimeout(() => setToast(null), 3500); };
+  const { laeuft, ausfuehren } = useAktion(flash);
+  // Die beiden Fenster zeigen ihre Fehler selbst, sonst stünden sie dahinter.
+  const buchung = useAktion(setBuchFehler);
+  const umstellung = useAktion((fehler) => setUmzug((u) => (u ? { ...u, fehler } : u)));
 
   const laden = useCallback(async () => {
     const [l, s] = await Promise.all([hh.list(), hh.summary()]);
@@ -95,7 +101,7 @@ export function Fixkosten() {
     e.preventDefault();
     const name = form.name.trim();
     if (!name) { setFormError("Bitte einen Namen angeben."); nameRef.current?.focus(); return; }
-    const betrag = Number(form.betrag.replace(",", "."));
+    const betrag = form.betrag.trim() ? leseZahl(form.betrag) : 0;
     if (!Number.isFinite(betrag) || betrag < 0) {
       setFormError("Der Betrag muss eine Zahl sein — 0 ist erlaubt, wenn du ihn noch nicht kennst.");
       return;
@@ -112,14 +118,16 @@ export function Fixkosten() {
       frist_einheit: alt?.frist_einheit ?? null,
       verlaengerung: alt?.verlaengerung ?? null,
     };
-    if (editId != null) await hh.update(editId, { ...payload, aktiv: 1 });
-    else await hh.create(payload);
-    setForm(leeresFormular());
-    setEditId(null);
-    setFormError(null);
-    await laden();
-    auswahlNeuLaden();
-    flash(editId != null ? "Position aktualisiert." : `„${name}" hinzugefügt.`);
+    await ausfuehren(async () => {
+      if (editId != null) await hh.update(editId, payload);
+      else await hh.create(payload);
+      setForm(leeresFormular());
+      setEditId(null);
+      setFormError(null);
+      await laden();
+      auswahlNeuLaden();
+      flash(editId != null ? "Position aktualisiert." : `„${name}" hinzugefügt.`);
+    });
   }
 
   function edit(p: Fixkost) {
@@ -127,7 +135,7 @@ export function Fixkosten() {
     setFormError(null);
     setForm({
       name: p.name,
-      betrag: p.betrag ? String(p.betrag).replace(".", ",") : "",
+      betrag: p.betrag ? alsEingabe(p.betrag) : "",
       intervall: p.intervall,
       faellig: p.faellig ?? "",
       konto: p.konto ?? "",
@@ -138,8 +146,10 @@ export function Fixkosten() {
   }
 
   async function umschalten(p: Fixkost) {
-    await hh.update(p.id, { ...p, aktiv: !p.aktiv });
-    await laden();
+    await ausfuehren(async () => {
+      await hh.update(p.id, { ...p, aktiv: !p.aktiv });
+      await laden();
+    });
   }
 
   async function loeschen(p: Fixkost) {
@@ -150,9 +160,11 @@ export function Fixkosten() {
       danger: true,
     });
     if (!ok) return;
-    await hh.remove(p.id);
-    await laden();
-    flash("Position gelöscht.");
+    await ausfuehren(async () => {
+      await hh.remove(p.id);
+      await laden();
+      flash("Position gelöscht.");
+    });
   }
 
   // --- Jetzt buchen --------------------------------------------------------
@@ -162,18 +174,20 @@ export function Fixkosten() {
   // echte Abbuchung nicht immer der Listenpreis ist.
   function openBuchen(p: Fixkost) {
     setBuchFehler(null);
-    setBuchModal({ pos: p, betrag: p.betrag ? String(p.betrag).replace(".", ",") : "", datum: heuteLokal() });
+    setBuchModal({ pos: p, betrag: p.betrag ? alsEingabe(p.betrag) : "", datum: heuteLokal() });
   }
 
   async function buchen() {
     if (!buchModal) return;
-    const betrag = parseBetrag(buchModal.betrag);
+    const betrag = leseZahl(buchModal.betrag);
     if (!Number.isFinite(betrag) || betrag <= 0) { setBuchFehler("Bitte einen Betrag größer als 0 angeben."); return; }
     if (!buchModal.datum) { setBuchFehler("Bitte ein Datum angeben."); return; }
-    await hh.fixkostBuchen(buchModal.pos.id, { betrag, datum: buchModal.datum });
-    setBuchModal(null);
-    await laden();
-    flash(`${buchModal.pos.name}: ${euro(betrag)} gebucht.`);
+    await buchung.ausfuehren(async () => {
+      await hh.fixkostBuchen(buchModal.pos.id, { betrag, datum: buchModal.datum });
+      setBuchModal(null);
+      await laden();
+      flash(`${buchModal.pos.name}: ${euro(betrag)} gebucht.`);
+    });
   }
 
   // --- Konto wechseln ------------------------------------------------------
@@ -191,15 +205,13 @@ export function Fixkosten() {
 
   async function umziehen() {
     if (!umzug) return;
-    try {
+    await umstellung.ausfuehren(async () => {
       const r = await hh.umziehen(umzug.von, umzug.nach);
       setUmzug(null);
       await laden();
       auswahlNeuLaden();
       flash(`${r.fixkosten} Fixkosten und ${r.einnahmen} ${r.einnahmen === 1 ? "Einnahme laufen" : "Einnahmen laufen"} jetzt über ${umzug.nach.trim()}.`);
-    } catch (e) {
-      setUmzug({ ...umzug, fehler: (e as Error).message });
-    }
+    });
   }
 
   // --- Verträge ------------------------------------------------------------
@@ -226,29 +238,33 @@ export function Fixkosten() {
   async function saveVertrag() {
     if (!vertragModal) return;
     const { pos, ende, wert, einheit, verlaengerung } = vertragModal;
-    await hh.update(pos.id, {
-      ...pos,
-      vertrag_ende: ende || null,
-      frist_wert: ende ? Number(wert) || null : null,
-      frist_einheit: ende ? einheit : null,
-      verlaengerung: ende ? Number(verlaengerung) || 0 : null,
+    await ausfuehren(async () => {
+      await hh.update(pos.id, {
+        ...pos,
+        vertrag_ende: ende || null,
+        frist_wert: ende ? Number(wert) || null : null,
+        frist_einheit: ende ? einheit : null,
+        verlaengerung: ende ? Number(verlaengerung) || 0 : null,
+      });
+      setVertragModal(null);
+      await laden();
+      flash(ende ? `Vertragsdaten für „${pos.name}" gespeichert.` : "Vertragsdaten entfernt.");
     });
-    setVertragModal(null);
-    await laden();
-    flash(ende ? `Vertragsdaten für „${pos.name}" gespeichert.` : "Vertragsdaten entfernt.");
   }
 
   /** Kündigungstermin als echte Aufgabe mit Erinnerung anlegen. */
   async function alsAufgabe(p: Fixkost) {
     const v = p.vertrag!;
-    await ag.create({
-      titel: `${p.name} kündigen`,
-      notiz: `Kündigungsfrist läuft am ${datumLabel(v.kuendbarBis)} ab (Laufzeit bis ${datumLabel(v.laufzeitBis)}).`,
-      faellig_datum: vorlauf(v.kuendbarBis, 7),
-      prioritaet: "hoch",
-      wiederholung: "einmalig",
+    await ausfuehren(async () => {
+      await ag.create({
+        titel: `${p.name} kündigen`,
+        notiz: `Kündigungsfrist läuft am ${datumLabel(v.kuendbarBis)} ab (Laufzeit bis ${datumLabel(v.laufzeitBis)}).`,
+        faellig_datum: vorlauf(v.kuendbarBis, 7),
+        prioritaet: "hoch",
+        wiederholung: "einmalig",
+      });
+      flash(`Aufgabe angelegt — Erinnerung 7 Tage vor Fristende.`);
     });
-    flash(`Aufgabe angelegt — Erinnerung 7 Tage vor Fristende.`);
   }
 
   const maxKategorie = Math.max(1, ...(summary?.jeKategorie.map((k) => k.betrag) ?? [1]));
@@ -295,7 +311,7 @@ export function Fixkosten() {
                 </span>
                 <span className="cell-actions">
                   {(p.vertrag!.status === "dringend" || p.vertrag!.status === "bald") && (
-                    <button className="btn ghost small" onClick={() => alsAufgabe(p)}>
+                    <button className="btn ghost small" onClick={() => alsAufgabe(p)} disabled={laeuft}>
                       <Icon name="wecker" /> Als Aufgabe
                     </button>
                   )}
@@ -358,7 +374,7 @@ export function Fixkosten() {
         <Waehler wert={form.konto} onWahl={(v) => upd({ konto: v })} liste={konten} platzhalter="Konto" className="hh-waehler" />
         <Waehler wert={form.kategorie} onWahl={(v) => upd({ kategorie: v })} liste={kategorien} platzhalter="Kategorie" className="hh-waehler" />
         <input className="wide" placeholder="Notiz" value={form.notiz} onChange={(e) => upd({ notiz: e.target.value })} />
-        <button className="btn" type="submit">{editId != null ? "Speichern" : <><Icon name="plus" /> Hinzufügen</>}</button>
+        <button className="btn" type="submit" disabled={laeuft}>{editId != null ? "Speichern" : <><Icon name="plus" /> Hinzufügen</>}</button>
         {editId != null && (
           <button type="button" className="btn ghost" onClick={() => { setEditId(null); setFormError(null); setForm(leeresFormular()); }}>
             Abbrechen
@@ -424,11 +440,11 @@ export function Fixkosten() {
                   >
                     <Icon name="dokument" />
                   </button>
-                  <button className="icon-btn" title={p.aktiv ? "Pausieren" : "Wieder aktivieren"} onClick={() => umschalten(p)}>
+                  <button className="icon-btn" title={p.aktiv ? "Pausieren" : "Wieder aktivieren"} onClick={() => umschalten(p)} disabled={laeuft}>
                     {p.aktiv ? <Icon name="pause" /> : <Icon name="abspielen" />}
                   </button>
                   <button className="icon-btn" title="Bearbeiten" onClick={() => edit(p)}><Icon name="bearbeiten" /></button>
-                  <button className="icon-btn danger" title="Löschen" onClick={() => loeschen(p)}><Icon name="loeschen" /></button>
+                  <button className="icon-btn danger" title="Löschen" onClick={() => loeschen(p)} disabled={laeuft}><Icon name="loeschen" /></button>
                 </span>
               </li>
             ))}
@@ -481,7 +497,7 @@ export function Fixkosten() {
           </div>
           <div className="modal-actions">
             <button className="btn ghost" onClick={() => setVertragModal(null)}>Abbrechen</button>
-            <button className="btn" onClick={saveVertrag}>Speichern</button>
+            <button className="btn" onClick={saveVertrag} disabled={laeuft}>Speichern</button>
           </div>
         </Modal>
       )}
@@ -515,7 +531,7 @@ export function Fixkosten() {
             <button className="btn ghost" onClick={() => setUmzug(null)}>Abbrechen</button>
             <button
               className="btn" onClick={umziehen}
-              disabled={!umzug.von.trim() || !umzug.nach.trim() || (umzug.zahl != null && umzug.zahl.fixkosten + umzug.zahl.einnahmen === 0)}
+              disabled={umstellung.laeuft || !umzug.von.trim() || !umzug.nach.trim() || (umzug.zahl != null && umzug.zahl.fixkosten + umzug.zahl.einnahmen === 0)}
             >
               Umstellen
             </button>
@@ -553,7 +569,7 @@ export function Fixkosten() {
           </div>
           <div className="modal-actions">
             <button className="btn ghost" onClick={() => setBuchModal(null)}>Abbrechen</button>
-            <button className="btn" onClick={buchen}>Buchen</button>
+            <button className="btn" onClick={buchen} disabled={buchung.laeuft}>Buchen</button>
           </div>
         </Modal>
       )}

@@ -211,6 +211,17 @@ body {
   animation-timing-function: var(--kurve);
 }
 
+/* Es wandern nur die benannten Symbole, die Seite selbst wechselt sofort.
+   Ueberblendet der Browser auch die Wurzel, liegt fuer die Dauer des Weges ein
+   Standbild ueber der ganzen Seite und schluckt jeden Klick. Beide Regeln
+   gehoeren zusammen: ohne die erste hilft die zweite nicht. */
+:root { view-transition-name: none; }
+::view-transition { pointer-events: none; }
+/* Ein Symbol ohne Gegenstueck auf der anderen Seite hat keinen Weg — es waere
+   nur ein Geist, der ueber dem neuen Inhalt verblasst. */
+::view-transition-old(*):only-child { animation: none; opacity: 0; }
+::view-transition-new(*):only-child { animation: none; }
+
 /* ---- Grundlayout ---------------------------------------------------- */
 
 .app {
@@ -1060,7 +1071,49 @@ input[type="month"]::-webkit-calendar-picker-indicator { filter: invert(0.75); c
   z-index: 50;
   animation: einblenden 0.16s ease;
 }
+.toast.warn { border-left-color: var(--amber); display: flex; align-items: center; gap: 10px; max-width: min(460px, calc(100vw - 44px)); }
 @keyframes einblenden { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+/* ---- Ausfaelle: Server weg, Bereich abgestuerzt ---------------------- */
+
+/* Klebt beim Rollen oben: Wer unten in einer Liste steht, soll es auch sehen. */
+.verbindung {
+  position: sticky; top: 0; z-index: 40; flex: none;
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 11px 15px;
+  font-size: 13.5px; color: var(--text-dim);
+  background: var(--surface-3);
+  border: 1px solid var(--line-strong); border-left: 3px solid var(--blue);
+  border-radius: var(--r-sm);
+}
+.verbindung > span { flex: 1 1 260px; min-width: 0; }
+.verbindung strong { color: var(--text); font-weight: 600; }
+.verbindung > .ikon { font-size: 18px; color: var(--blue); }
+.verbindung.weg { border-left-color: var(--red); }
+.verbindung.weg > .ikon { color: var(--red); }
+
+.ausfall {
+  padding: 20px 22px;
+  background: var(--surface);
+  border: 1px solid var(--line); border-left: 3px solid var(--red);
+  border-radius: var(--r);
+}
+.ausfall-ganz { max-width: 620px; margin: 12vh auto 0; }
+.ausfall-titel { display: flex; align-items: center; gap: 10px; margin: 0 0 8px; font-size: 17px; font-weight: 550; }
+.ausfall-titel .ikon { color: var(--red); }
+.ausfall p { margin: 0 0 8px; font-size: 14px; color: var(--text-dim); }
+.ausfall .ausfall-technik { font-size: 12px; color: var(--text-faint); overflow-wrap: anywhere; }
+.ausfall-knoepfe { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+/* Ueber dem ausgedehnten ::after des Kartentitels, sonst oeffnet der Knopf
+   das Modul. */
+.ausfall-kachel {
+  position: relative; z-index: 1;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 10px;
+  font-size: 13px; color: var(--text-dim);
+}
+.ausfall-kachel .ikon { color: var(--red); vertical-align: -0.15em; }
+.ausfall-kachel .btn .ikon { color: inherit; }
+.ausfall-rand { display: flex; align-items: center; gap: 12px; border-left-color: var(--red); }
 
 .reminder-banner {
   position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
@@ -1397,6 +1450,13 @@ input[type="month"]::-webkit-calendar-picker-indicator { filter: invert(0.75); c
   min-height: 100vh; display: grid; place-items: center;
   color: var(--text-faint); font-size: 14px; letter-spacing: 0.08em;
 }
+.tuer-ausfall {
+  display: flex; flex-direction: column; gap: 10px;
+  max-width: 440px; padding: 20px; text-align: center;
+  letter-spacing: normal; line-height: 1.55;
+}
+.tuer-ausfall strong { color: var(--text); font-size: 16px; font-weight: 550; }
+.tuer-ausfall .ikon { color: var(--amber); vertical-align: -0.15em; }
 .tuer { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
 .tuer-karte {
   width: 100%; max-width: 420px;
@@ -2806,7 +2866,7 @@ td.hh-plus { color: var(--green-soft); font-variant-numeric: tabular-nums; }
    Luft zwischen den Zahlen als Zahlen. `align-items: start` haelt kurze
    Karten kurz, statt sie auf die Hoehe der laengsten zu strecken. */
 .pk-bloecke {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(330px, 100%), 1fr));
   gap: 16px; align-items: start;
 }
 .pk-block {
@@ -2847,7 +2907,7 @@ td.hh-plus { color: var(--green-soft); font-variant-numeric: tabular-nums; }
 .pk-verlauf {
   list-style: none; margin: 0; padding: 0;
   background: var(--line); border: 1px solid var(--line); border-radius: var(--r);
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr));
   gap: 1px; overflow: hidden;
 }
 .pk-vz-knopf {
@@ -2993,9 +3053,15 @@ td.hh-plus { color: var(--green-soft); font-variant-numeric: tabular-nums; }
   /* Auf schmalen Schirmen rutscht der Knopf unter die Ueberschrift, statt
      sie zusammenzuquetschen — dafuer sorgt das flex-wrap in .hero-titel. */
   .hero-titel { gap: 10px; }
+  .pk-inhalt { grid-template-columns: minmax(0, 1fr); padding: 18px; }
+  .pk-bild { justify-self: start; }
 }
 
 @media (max-width: 1000px) {
+  /* Reiter und Umschalter rutschen in die naechste Zeile, statt sich
+     Buchstabe fuer Buchstabe zusammenzuquetschen. */
+  .tabs, .section-head, .art-wahl, .zeitraum-wahl { flex-wrap: wrap; }
+  .tab, .seg-btn, .section-title, .bs { white-space: nowrap; }
   .hh-zeile { grid-template-columns: 1fr auto auto; }
   .hh-intervall, .hh-konto, .hh-faellig { display: none; }
   .hh-zeile.einnahme { grid-template-columns: 1fr auto auto; }
@@ -3013,7 +3079,10 @@ td.hh-plus { color: var(--green-soft); font-variant-numeric: tabular-nums; }
 }
 
 @media (max-width: 860px) {
-  .app, .app.collapsed { grid-template-columns: 1fr; height: auto; overflow: visible; }
+  /* minmax(0, …): Eine nackte `1fr`-Spalte wird nie schmaler als ihr
+     breitester Inhalt — ein einziges langes Wort schob sonst die ganze Seite
+     auf die doppelte Breite des Bildschirms. */
+  .app, .app.collapsed { grid-template-columns: minmax(0, 1fr); height: auto; overflow: visible; }
   .sidebar {
     flex-direction: row; align-items: center; flex-wrap: wrap;
     height: auto; overflow: visible;
@@ -3021,9 +3090,19 @@ td.hh-plus { color: var(--green-soft); font-variant-numeric: tabular-nums; }
   }
   .sidebar-toggle { display: none; }
   .nav { flex-direction: row; flex-wrap: wrap; }
-  .sidebar-tools { margin-top: 0; flex-direction: row; align-items: center; }
+  .sidebar-tools { margin-top: 0; flex-direction: row; flex-wrap: wrap; align-items: center; }
   .status { margin: 0; }
-  .main { padding: 22px 18px; height: auto; overflow: visible; }
+  /* Namen ohne Leerzeichen brechen um, statt die Knoepfe daneben aus dem Bild
+     zu schieben. Tabellen nicht: die rollen in ihrem eigenen Kasten. */
+  .main { padding: 22px 18px; height: auto; overflow: visible; overflow-wrap: anywhere; }
+  .main table { overflow-wrap: normal; }
+  .buch-summen, .toolbar-actions, .week-nav { flex-wrap: wrap; }
+  .hh-zeile .cell-actions { white-space: normal; }
+  .punch-controls { min-width: 0; max-width: 100%; }
+  .proj-select, .entry-form select { min-width: 0; max-width: 100%; }
+  .reminder-banner { width: max-content; max-width: calc(100vw - 32px); }
+  .tresor-tor-fuss { flex-wrap: wrap; justify-content: center; }
+  .tresor-tor-fuss .back-link { white-space: nowrap; }
   .welcome { font-size: 27px; }
   .hero { align-items: flex-start; }
   .clock, .hero-weather { border-left: none; padding-left: 0; }
@@ -3032,6 +3111,21 @@ td.hh-plus { color: var(--green-soft); font-variant-numeric: tabular-nums; }
 @media (max-width: 700px) {
   .ov-forecast { grid-template-columns: repeat(auto-fit, minmax(80px, 1fr)); }
   .hero-weather-metrics { display: none; }
+  .hh-zeile, .hh-zeile.einnahme { grid-template-columns: minmax(0, 1fr) auto; }
+  .hh-name { grid-column: 1 / -1; white-space: normal; flex-wrap: wrap; }
+  .hh-betrag { text-align: left; }
+  .gb-next { grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 7px; }
+  .gb-next .gb-name { grid-column: 2 / -1; }
+  .gb-next .gb-alter { grid-column: 2; white-space: nowrap; }
+  .gb-next .gb-wann { grid-column: 3; }
+  .dk-warnung .schloss-klein, .nz-warnung .schloss-klein { flex-wrap: wrap; justify-content: flex-start; margin-left: 0; }
+  .panel-head { flex-wrap: wrap; }
+  .panel-head h3 { flex: 1 1 150px; min-width: 0; }
+  .proj-aktionen { flex-wrap: wrap; }
+  .fz-frist { flex-wrap: wrap; }
+  .fz-frist-label { flex-basis: 100%; }
+  .kv { overflow-wrap: normal; }
+  .kv-uhr { white-space: nowrap; }
 }
 
 /* ======================================================================
@@ -3650,7 +3744,12 @@ rect.dg-saeule { fill: var(--dg); }
   background: var(--bg-sunk);
   border: 1px solid var(--line);
 }
-.schloss-klein input { width: 100%; text-align: center; }
+.schloss-klein input {
+  width: 100%; min-width: 0; padding: 8px 11px; text-align: center;
+  font: inherit; font-size: 14px; color: var(--text);
+  background: var(--bg-sunk); border: 1px solid var(--line); border-radius: var(--r-sm);
+}
+.schloss-klein input:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; border-color: var(--blue); }
 .schloss-klein-fehler { margin: 0; display: inline-flex; align-items: center; gap: 6px; color: var(--red-soft); }
 
 /* ---- Gesetzter Text (Vorschau) --------------------------------------- */
@@ -3960,4 +4059,10 @@ rect.dg-saeule { fill: var(--dg); }
 
 @media (max-width: 700px) {
   .cl-marke { margin-left: 0; }
+  /* Der Name bekommt die erste Zeile fuer sich. Neben Fach, Frist und Knoepfen
+     blieb von ihm sonst „Do…" uebrig. */
+  .dk-kopf { flex-wrap: wrap; row-gap: 8px; }
+  .dk-titel { flex: 1 1 100%; white-space: normal; }
+  .dk-marken { margin-left: 0; flex-wrap: wrap; min-width: 0; flex-shrink: 1; }
+  .dk-kopf .cell-actions { margin-left: auto; }
 }

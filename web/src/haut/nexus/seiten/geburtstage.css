@@ -45,6 +45,10 @@ html[data-haut="nexus"] .gb-next.heute .gb-wann {
   background: color-mix(in oklab, var(--pink) 14%, transparent);
 }
 html[data-haut="nexus"] .gb-alter { font-size: 0.74rem; }
+/* Neben der Schiene ist auf dem Telefon kein Platz fuer Alter UND Pille. */
+@media (max-width: 620px) {
+  html[data-haut="nexus"] .gb-next .gb-wann { grid-column: 2 / -1; justify-self: start; margin-top: 3px; }
+}
 
 /* Die Monatspanels: Zeilen wie im Haushalt. */
 html[data-haut="nexus"] .gb-zeile {

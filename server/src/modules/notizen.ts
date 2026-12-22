@@ -1,5 +1,6 @@
 import { machRouter } from "../route.js";
 import { db } from "../db.js";
+import { datumOderNull } from "../eingabe.js";
 import {
   fruehestes, tageZaehlen,
   type ProfilBeitrag, type ProfilZahl, type ServerModule, type Termin, type Treffer,
@@ -60,6 +61,12 @@ const now = () => new Date().toISOString();
 
 // --- Helfer ---------------------------------------------------------------
 
+/** Jetzt, aber nie derselbe Zeitpunkt wie vorher: Daran haengt der Abgleich beim Speichern. */
+const naechsterStand = (vorher: string): string => {
+  const t = now();
+  return t === vorher ? new Date(Date.parse(vorher) + 1).toISOString() : t;
+};
+
 /** Titel fuer Listen, wenn keiner vergeben wurde. */
 const OHNE_TITEL = "Ohne Titel";
 
@@ -76,7 +83,7 @@ function auszug(md: string): string {
     .replace(/^\s{0,3}[#>]+\s*/gm, "")              // Ueberschrift, Zitat
     .replace(/^\s*[-*+]\s+(\[[ xX]\]\s*)?/gm, "")   // Listenpunkt, Kaestchen
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")      // Link/Bild -> Beschriftung
-    .replace(/[*_`~]/g, "")
+    .replace(/[*`~]|(?<![\p{L}\p{N}])_+|_+(?![\p{L}\p{N}])/gu, "") // `foto_2024.jpg` behaelt seinen Strich
     .replace(/\s+/g, " ")
     .trim();
   return text.length > 180 ? `${text.slice(0, 179)}…` : text;
@@ -103,13 +110,14 @@ function schlagworte(roh: unknown): string {
   return out.join(", ");
 }
 
-const istDatum = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s);
-
 /**
  * Obergrenzen. Der Body-Parser laesst 1 MB durch, und ein Chiffrat ist als
- * Base64 rund ein Drittel groesser als sein Klartext.
+ * Base64 rund ein Drittel groesser als sein Klartext — bei Umlauten noch mehr.
+ * Deshalb hat es eine eigene Grenze; die 200.000 Zeichen Klartext prueft bei
+ * verschluesselten Notizen der Browser, der sie als Einziger zaehlen kann.
  */
 const MAX_INHALT = 200_000;
+const MAX_CHIFFRAT = 900_000;
 const MAX_TITEL = 200;
 
 type Zeile = {
@@ -147,16 +155,15 @@ function felderAus(b: Record<string, unknown>, nurGesetzte: boolean):
   }
   if (!nurGesetzte || b.inhalt !== undefined) {
     const inhalt = String(b.inhalt ?? "");
-    if (inhalt.length > MAX_INHALT) return { fehler: "Die Notiz ist zu lang." };
+    if (inhalt.length > (b.verschluesselt ? MAX_CHIFFRAT : MAX_INHALT))
+      return { fehler: `Die Notiz ist zu lang (höchstens ${MAX_INHALT.toLocaleString("de-DE")} Zeichen).` };
     f.inhalt = inhalt;
   }
   if (!nurGesetzte || b.schlagworte !== undefined) f.schlagworte = schlagworte(b.schlagworte);
   if (!nurGesetzte || b.angeheftet !== undefined) f.angeheftet = b.angeheftet ? 1 : 0;
   if (!nurGesetzte || b.verschluesselt !== undefined) f.verschluesselt = b.verschluesselt ? 1 : 0;
   if (!nurGesetzte || b.wiedervorlage !== undefined) {
-    const w = b.wiedervorlage == null ? "" : String(b.wiedervorlage);
-    if (w && !istDatum(w)) return { fehler: "Die Wiedervorlage ist kein gültiges Datum." };
-    f.wiedervorlage = w || null;
+    f.wiedervorlage = datumOderNull(b.wiedervorlage, "Wiedervorlage");
   }
   return { felder: f };
 }
@@ -236,12 +243,30 @@ router.put("/:id", async (req, res) => {
   const namen = Object.keys(f);
   if (namen.length === 0) return res.status(400).json({ error: "Nichts zu ändern" });
 
-  const t = now();
-  const satz = [...namen.map((k) => `${k}=?`), "updated_at=?"].join(", ");
-  const werte = [...namen.map((k) => f[k]), t, req.params.id];
-  const info = await db.schreibe(`UPDATE notizen SET ${satz} WHERE id=?`, ...werte);
-  if (info.zeilen === 0) return res.status(404).json({ error: "Notiz nicht gefunden" });
-  res.json({ ok: true, updated_at: t });
+  /*
+   * `bisher` ist der Stand, den der Schreibende vor sich hatte. Hat in der
+   * Zwischenzeit jemand anders gespeichert (ein zweites Fenster), gewinnt
+   * nicht still der Letzte. Lesen und Schreiben gehoeren dafuer in eine Klammer.
+   */
+  const bisher = typeof req.body?.bisher === "string" ? req.body.bisher : null;
+  const ergebnis = await db.transaktion(async () => {
+    const alt = await db.eine<{ updated_at: string }>("SELECT updated_at FROM notizen WHERE id=?", req.params.id);
+    if (!alt) return "fehlt" as const;
+    if (bisher !== null && bisher !== alt.updated_at) return "veraltet" as const;
+    // Anheften aendert die Notiz nicht, also auch nicht ihr Datum. Sonst
+    // meldete ein offener Editor danach eine fremde Aenderung.
+    const nurAngeheftet = namen.length === 1 && namen[0] === "angeheftet";
+    const t = nurAngeheftet ? alt.updated_at : naechsterStand(alt.updated_at);
+    await db.schreibe(
+      `UPDATE notizen SET ${[...namen.map((k) => `${k}=?`), "updated_at=?"].join(", ")} WHERE id=?`,
+      ...namen.map((k) => f[k]), t, req.params.id
+    );
+    return { updated_at: t };
+  });
+  if (ergebnis === "fehlt") return res.status(404).json({ error: "Notiz nicht gefunden" });
+  if (ergebnis === "veraltet")
+    return res.status(409).json({ error: "Diese Notiz wurde inzwischen an anderer Stelle geändert." });
+  res.json({ ok: true, ...ergebnis });
 });
 
 /**

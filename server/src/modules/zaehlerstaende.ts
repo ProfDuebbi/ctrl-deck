@@ -1,5 +1,7 @@
 import { machRouter } from "../route.js";
 import { db, getSetting, setSetting } from "../db.js";
+import { datumPflicht } from "../eingabe.js";
+import { einesVon, mussTreffen, textOderNull, textPflicht, zahlOderNull, zahlPflicht } from "./angaben.js";
 import {
   fruehestes, tageZaehlen,
   type Akzent, type Diagramm, type Messpunkt, type ProfilBeitrag, type ProfilZahl,
@@ -54,12 +56,58 @@ async function einrichten(): Promise<void> {
   }
 }
 
-/** Zahl oder null — leere Tariffelder sollen nicht als 0 durchrutschen. */
-function zahlOderNull(v: unknown): number | null {
-  if (v === null || v === undefined || v === "") return null;
-  const n = Number(v);
-  return Number.isFinite(n) && n >= 0 ? n : null;
+// --- Verbrauch --------------------------------------------------------------
+
+type Ablesung = { datum: string; stand: number };
+
+interface Abschnitt {
+  /** Datum der zweiten Ablesung — erst mit ihr ist der Verbrauch bekannt. */
+  bis: string;
+  tage: number;
+  /** `null` nach einem Zaehlertausch: Der neue zaehlt von vorn. */
+  verbrauch: number | null;
 }
+
+/**
+ * Der Verbrauch von Ablesung zu Ablesung.
+ *
+ * Ein Zaehler laeuft nur vorwaerts. Steht der zweite Stand unter dem ersten,
+ * wurde er getauscht, und was dazwischen verbraucht wurde, weiss niemand —
+ * frueher galt der Unterschied als negativer Verbrauch und erfand ein Guthaben.
+ * Die Oberflaeche rechnet genauso (`web/src/modules/zaehlerstaende/api.ts`).
+ */
+function abschnitte(rows: Ablesung[]): Abschnitt[] {
+  return rows.slice(1).map((r, i) => {
+    const vorher = rows[i];
+    const delta = r.stand - vorher.stand;
+    return {
+      bis: r.datum,
+      tage: Math.max(1, Math.round((+new Date(r.datum) - +new Date(vorher.datum)) / 864e5)),
+      verbrauch: delta < 0 ? null : delta,
+    };
+  });
+}
+
+/** Der juengste Abschnitt, dessen Verbrauch bekannt ist. */
+const letzterBekannter = (rows: Ablesung[]) =>
+  abschnitte(rows).reverse().find((a): a is Abschnitt & { verbrauch: number } => a.verbrauch !== null) ?? null;
+
+/** Die Felder eines Zaehlers, geprueft. Leere Tariffelder sind erlaubt. */
+const liesZaehler = (b: any) => [
+  textPflicht(b?.name, "Name"),
+  textOderNull(b?.einheit, "Einheit") ?? "Einheit",
+  einesVon(b?.accent, ["blue", "pink", "violet"], "blue", "Farbe"),
+  zahlOderNull(b?.preis, "Preis", { von: 0 }),
+  zahlOderNull(b?.grundpreis, "Grundpreis", { von: 0 }),
+  zahlOderNull(b?.abschlag, "Abschlag", { von: 0 }),
+];
+
+/** Die Felder einer Ablesung, geprueft. */
+const liesAblesung = (b: any) => [
+  datumPflicht(b?.datum),
+  zahlPflicht(b?.stand, "Zählerstand", { von: 0 }),
+  textOderNull(b?.notiz, "Notiz"),
+];
 
 // --- Router ---------------------------------------------------------------
 
@@ -71,34 +119,26 @@ router.get("/meters", async (_req, res) => {
 });
 
 router.post("/meters", async (req, res) => {
-  const b = req.body ?? {};
-  if (!b.name?.trim()) return res.status(400).json({ error: "name fehlt" });
+  const felder = liesZaehler(req.body);
   const info = await db.transaktion(async () => {
     // Groesste Sortiernummer lesen und die naechste vergeben gehoert zusammen —
     // sonst bekommen zwei gleichzeitig angelegte Zaehler dieselbe.
     const maxSort = (await db.eine<{ s: number }>("SELECT COALESCE(MAX(sort),-1) s FROM meters"))!.s;
     return db.schreibe(
-      `INSERT INTO meters (name, einheit, accent, sort, preis, grundpreis, abschlag, created_at)
+      `INSERT INTO meters (name, einheit, accent, preis, grundpreis, abschlag, sort, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      b.name.trim(), (b.einheit || "").trim() || "Einheit", b.accent || "blue", maxSort + 1,
-      zahlOderNull(b.preis), zahlOderNull(b.grundpreis), zahlOderNull(b.abschlag), now()
+      ...felder, maxSort + 1, now()
     );
   });
   res.json({ id: info.id });
 });
 
 router.put("/meters/:id", async (req, res) => {
-  const b = req.body ?? {};
-  await db.schreibe(
+  const { zeilen } = await db.schreibe(
     `UPDATE meters SET name=?, einheit=?, accent=?, preis=?, grundpreis=?, abschlag=? WHERE id=?`,
-    (b.name || "").trim() || "Zähler",
-    (b.einheit || "").trim() || "Einheit",
-    b.accent || "blue",
-    zahlOderNull(b.preis),
-    zahlOderNull(b.grundpreis),
-    zahlOderNull(b.abschlag),
-    req.params.id
+    ...liesZaehler(req.body), req.params.id
   );
+  mussTreffen(zeilen, "Diesen Zähler gibt es nicht mehr.");
   res.json({ ok: true });
 });
 
@@ -107,7 +147,8 @@ router.delete("/meters/:id", async (req, res) => {
   // einem Fehler nach dem ersten Loeschen stehen, haette er keine Werte mehr.
   await db.transaktion(async () => {
     await db.schreibe("DELETE FROM meter_readings WHERE meter_id=?", req.params.id);
-    await db.schreibe("DELETE FROM meters WHERE id=?", req.params.id);
+    const { zeilen } = await db.schreibe("DELETE FROM meters WHERE id=?", req.params.id);
+    mussTreffen(zeilen, "Diesen Zähler gibt es nicht mehr.");
   });
   res.json({ ok: true });
 });
@@ -120,33 +161,29 @@ router.get("/meters/:id/readings", async (req, res) => {
 });
 
 router.post("/meters/:id/readings", async (req, res) => {
-  const b = req.body ?? {};
-  if (!b.datum) return res.status(400).json({ error: "datum fehlt" });
-  const stand = Number(b.stand);
-  if (!Number.isFinite(stand)) return res.status(400).json({ error: "ungültiger Zählerstand" });
+  const felder = liesAblesung(req.body);
+  // Die Tabelle hat keinen Fremdschluessel. Ohne diese Pruefung haengt die
+  // Ablesung an einem Zaehler, den es nicht gibt, und taucht nie wieder auf.
+  const da = await db.eine("SELECT id FROM meters WHERE id=?", req.params.id);
+  mussTreffen(da ? 1 : 0, "Diesen Zähler gibt es nicht mehr.");
   const info = await db.schreibe(
-    `INSERT INTO meter_readings (meter_id, datum, stand, notiz, created_at) VALUES (?, ?, ?, ?, ?)`,
-    req.params.id, b.datum, stand, b.notiz || null, now()
+    `INSERT INTO meter_readings (datum, stand, notiz, meter_id, created_at) VALUES (?, ?, ?, ?, ?)`,
+    ...felder, req.params.id, now()
   );
   res.json({ id: info.id });
 });
 
 router.put("/readings/:id", async (req, res) => {
-  const b = req.body ?? {};
-  const stand = Number(b.stand);
-  if (!Number.isFinite(stand)) return res.status(400).json({ error: "ungültiger Zählerstand" });
-  await db.schreibe(
+  const { zeilen } = await db.schreibe(
     `UPDATE meter_readings SET datum=?, stand=?, notiz=? WHERE id=?`,
-    b.datum,
-    stand,
-    b.notiz || null,
-    req.params.id
+    ...liesAblesung(req.body), req.params.id
   );
+  mussTreffen(zeilen);
   res.json({ ok: true });
 });
 
 router.delete("/readings/:id", async (req, res) => {
-  await db.schreibe("DELETE FROM meter_readings WHERE id=?", req.params.id);
+  mussTreffen((await db.schreibe("DELETE FROM meter_readings WHERE id=?", req.params.id)).zeilen);
   res.json({ ok: true });
 });
 
@@ -161,12 +198,7 @@ router.get("/summary", async (_req, res) => {
       "SELECT datum, stand FROM meter_readings WHERE meter_id=? ORDER BY datum ASC, id ASC", m.id
     );
     const last = rows[rows.length - 1] ?? null;
-    const prev = rows[rows.length - 2] ?? null;
-    let perDay: number | null = null;
-    if (last && prev) {
-      const days = Math.max(1, Math.round((+new Date(last.datum) - +new Date(prev.datum)) / 864e5));
-      perDay = (last.stand - prev.stand) / days;
-    }
+    const zuletzt = letzterBekannter(rows);
     out.push({
       id: m.id,
       name: m.name,
@@ -175,7 +207,7 @@ router.get("/summary", async (_req, res) => {
       count: rows.length,
       lastStand: last?.stand ?? null,
       lastDatum: last?.datum ?? null,
-      perDay,
+      perDay: zuletzt ? zuletzt.verbrauch / zuletzt.tage : null,
     });
   }
   res.json(out);
@@ -215,18 +247,14 @@ async function profil(von: string, bis: string): Promise<ProfilBeitrag> {
     const rows = await db.alle<{ datum: string; stand: number }>(
       "SELECT datum, stand FROM meter_readings WHERE meter_id=? ORDER BY datum ASC, id ASC", m.id
     );
-    if (rows.length < 2) continue;
-    const letzte = rows[rows.length - 1];
-    const vorige = rows[rows.length - 2];
-    const tage = Math.max(1, Math.round((+new Date(letzte.datum) - +new Date(vorige.datum)) / 864e5));
-    const proTag = (letzte.stand - vorige.stand) / tage;
+    const zuletzt = letzterBekannter(rows);
+    if (!zuletzt) continue;
+    const proTag = zuletzt.verbrauch / zuletzt.tage;
 
     const kosten = m.preis ? proTag * 30.4 * m.preis + (m.grundpreis ?? 0) : null;
     zahlen.push({
       id: `zaehlerstaende:${m.id}`,
-      // Echtes Minuszeichen statt Bindestrich: ein negativer Verbrauch kommt
-      // vor (ausgetauschter Zaehler) und soll dann auch wie eine Zahl aussehen.
-      wert: `${proTag.toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).replace("-", "−")} ${m.einheit}`,
+      wert: `${proTag.toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${m.einheit}`,
       label: `${m.name} je Tag`,
       hinweis: kosten
         ? `≈ ${kosten.toFixed(0)} € im Monat${m.abschlag ? ` · ${m.abschlag.toFixed(0)} € Abschlag` : ""}`
@@ -283,17 +311,11 @@ async function diagramme(von: string, bis: string): Promise<Diagramm[]> {
       "SELECT datum, stand FROM meter_readings WHERE meter_id = ? ORDER BY datum ASC, id ASC", m.id
     );
 
-    const punkte: Messpunkt[] = [];
-    for (let i = 1; i < rows.length; i++) {
-      // Der Punkt gehoert an das ENDE des Zeitraums: der Verbrauch ist erst
-      // mit der zweiten Ablesung bekannt.
-      if (rows[i].datum < von || rows[i].datum > bis) continue;
-      const tage = Math.max(1, Math.round((+new Date(rows[i].datum) - +new Date(rows[i - 1].datum)) / 864e5));
-      punkte.push({
-        x: rows[i].datum.slice(0, 7),
-        y: Math.round(((rows[i].stand - rows[i - 1].stand) / tage) * 100) / 100,
-      });
-    }
+    // Der Punkt gehoert an das ENDE des Zeitraums: der Verbrauch ist erst mit
+    // der zweiten Ablesung bekannt. Ein Zaehlertausch bekommt keinen.
+    const punkte: Messpunkt[] = abschnitte(rows)
+      .filter((a) => a.verbrauch !== null && a.bis >= von && a.bis <= bis)
+      .map((a) => ({ x: a.bis.slice(0, 7), y: Math.round((a.verbrauch! / a.tage) * 100) / 100 }));
     // Unter drei Punkten ist das keine Entwicklung, sondern eine Zahl — die
     // steht schon auf der Kachel und im Profil.
     if (punkte.length < 3) continue;

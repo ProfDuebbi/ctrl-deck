@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { gb, MONATE, wannText, type Geburtstag } from "./api";
 import { useConfirm } from "../../core/ui";
+import { useAktion } from "../../core/aktion";
 import { Icon } from "../../core/Icon";
 
 const leeresFormular = () => ({ name: "", tag: "", monat: "", jahr: "", verstorben: "", notiz: "" });
@@ -16,6 +17,8 @@ export function View() {
   const nameRef = useRef<HTMLInputElement>(null);
 
   const flash = (m: string) => { setToast(m); setTimeout(() => setToast(null), 3500); };
+  const { laeuft, ausfuehren } = useAktion(flash);
+  const leeren = () => { setEditId(null); setFormError(null); setForm(leeresFormular()); };
   const laden = useCallback(() => gb.list().then(setListe), []);
   useEffect(() => { laden(); }, [laden]);
 
@@ -50,25 +53,28 @@ export function View() {
     if (!name) { setFormError("Bitte einen Namen angeben."); nameRef.current?.focus(); return; }
     const tag = Number(form.tag);
     const monat = Number(form.monat);
-    if (!(tag >= 1 && tag <= 31)) return setFormError("Der Tag muss zwischen 1 und 31 liegen.");
+    if (!Number.isInteger(tag) || !(tag >= 1 && tag <= 31)) return setFormError("Der Tag muss zwischen 1 und 31 liegen.");
     if (!(monat >= 1 && monat <= 12)) return setFormError("Bitte einen Monat auswählen.");
     // Der 31. Februar existiert nicht — Date rollt sonst still in den März.
     if (new Date(2024, monat - 1, tag).getMonth() !== monat - 1)
       return setFormError(`Den ${tag}. gibt es im ${MONATE[monat - 1]} nicht.`);
 
-    const payload = {
-      name, tag, monat,
-      jahr: form.jahr ? Number(form.jahr) : null,
-      verstorben: form.verstorben ? Number(form.verstorben) : null,
-      notiz: form.notiz || null,
-    };
-    if (editId != null) await gb.update(editId, payload);
-    else await gb.create(payload);
-    setForm(leeresFormular());
-    setEditId(null);
-    setFormError(null);
-    await laden();
-    flash(editId != null ? "Eintrag aktualisiert." : `„${name}" hinzugefügt.`);
+    const dieses = new Date().getFullYear();
+    const lesbar = (jahr: string) => !jahr.trim() || (/^\d{4}$/.test(jahr.trim()) && Number(jahr) <= dieses);
+    if (!lesbar(form.jahr) || !lesbar(form.verstorben))
+      return setFormError("Bitte das Jahr vierstellig angeben, und nicht in der Zukunft.");
+    const jahr = Number(form.jahr) || null;
+    const verstorben = Number(form.verstorben) || null;
+    if (jahr && verstorben && verstorben < jahr) return setFormError("Das Todesjahr liegt vor dem Geburtsjahr.");
+
+    const payload = { name, tag, monat, jahr, verstorben, notiz: form.notiz || null };
+    await ausfuehren(async () => {
+      if (editId != null) await gb.update(editId, payload);
+      else await gb.create(payload);
+      leeren();
+      await laden();
+      flash(editId != null ? "Eintrag aktualisiert." : `„${name}“ hinzugefügt.`);
+    });
   }
 
   function edit(g: Geburtstag) {
@@ -90,9 +96,12 @@ export function View() {
       confirmLabel: "Löschen", danger: true,
     });
     if (!ok) return;
-    await gb.remove(g.id);
-    await laden();
-    flash("Eintrag gelöscht.");
+    await ausfuehren(async () => {
+      await gb.remove(g.id);
+      if (editId === g.id) leeren();
+      await laden();
+      flash("Eintrag gelöscht.");
+    });
   }
 
   return (
@@ -133,9 +142,9 @@ export function View() {
         <input type="number" placeholder="Geburtsjahr" value={form.jahr} onChange={(e) => upd({ jahr: e.target.value })} style={{ maxWidth: 130 }} />
         <input type="number" placeholder="verstorben" title="Todesjahr — macht den Termin zum Gedenktag" value={form.verstorben} onChange={(e) => upd({ verstorben: e.target.value })} style={{ maxWidth: 120 }} />
         <input className="wide" placeholder="Notiz" value={form.notiz} onChange={(e) => upd({ notiz: e.target.value })} />
-        <button className="btn" type="submit">{editId != null ? "Speichern" : <><Icon name="plus" /> Hinzufügen</>}</button>
+        <button className="btn" type="submit" disabled={laeuft}>{editId != null ? "Speichern" : <><Icon name="plus" /> Hinzufügen</>}</button>
         {editId != null && (
-          <button type="button" className="btn ghost" onClick={() => { setEditId(null); setFormError(null); setForm(leeresFormular()); }}>
+          <button type="button" className="btn ghost" onClick={leeren}>
             Abbrechen
           </button>
         )}

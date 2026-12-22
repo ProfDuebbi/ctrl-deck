@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  hh, euro, parseBetrag, datumLabel, periodeLabel, periodeHeute, heuteLokal,
+  hh, euro, alsEingabe, datumLabel, periodeLabel, periodeHeute,
   EINNAHME_NAMEN, MONATE,
   type Einnahme, type Buchung, type Summary,
 } from "./api";
+import { useAktion } from "../../core/aktion";
+import { heuteLokal, leseZahl } from "../../core/eingabe";
 import { useConfirm } from "../../core/ui";
 import { Icon } from "../../core/Icon";
 import { useKonten, useEinnahmeKategorien, auswahlNeuLaden } from "./auswahl";
@@ -41,6 +43,7 @@ export function Einnahmen() {
   const sonderBetragRef = useRef<HTMLInputElement>(null);
 
   const flash = (m: string) => { setToast(m); setTimeout(() => setToast(null), 3500); };
+  const { laeuft, ausfuehren } = useAktion(flash);
 
   // Zeitraum des laufenden Monats — fuer die Uebersicht "was kam diesen Monat rein".
   const { von, bis, monatsLabel } = useMemo(() => {
@@ -68,6 +71,10 @@ export function Einnahmen() {
     [liste, zeigeInaktive]
   );
 
+  // Dieselbe Regel wie in der Summe darüber: Beendete und künftige zählen nicht.
+  const laeuftJetzt = (e: Einnahme) =>
+    !!e.aktiv && e.start <= periodeHeute() && (!e.ende || e.ende >= periodeHeute());
+
   const monatsSumme = useMemo(() => monat.reduce((s, b) => s + b.betrag, 0), [monat]);
 
   const upd = (patch: Partial<ReturnType<typeof leeresFormular>>) => {
@@ -85,7 +92,7 @@ export function Einnahmen() {
     e.preventDefault();
     const name = form.name.trim();
     if (!name) { setFormError("Bitte einen Namen angeben — z. B. „Gehalt“."); nameRef.current?.focus(); return; }
-    const betrag = parseBetrag(form.betrag);
+    const betrag = leseZahl(form.betrag);
     if (!Number.isFinite(betrag) || betrag <= 0) {
       setFormError("Bitte einen Betrag größer als 0 angeben.");
       return;
@@ -105,16 +112,18 @@ export function Einnahmen() {
       start: form.start || periodeHeute(), ende: form.ende || null,
       notiz: form.notiz || null,
     };
-    const res = editId != null
-      ? await hh.updateEinnahme(editId, { ...payload, aktiv: 1 })
-      : await hh.createEinnahme(payload);
-    setForm(leeresFormular());
-    setEditId(null);
-    setFormError(null);
-    await laden();
-    auswahlNeuLaden();
-    const nachgebucht = res.gebucht > 0 ? ` — ${res.gebucht} fällige Buchung(en) angelegt.` : "";
-    flash((editId != null ? "Einnahme aktualisiert." : `„${name}“ angelegt.`) + nachgebucht);
+    await ausfuehren(async () => {
+      const res = editId != null
+        ? await hh.updateEinnahme(editId, payload)
+        : await hh.createEinnahme(payload);
+      setForm(leeresFormular());
+      setEditId(null);
+      setFormError(null);
+      await laden();
+      auswahlNeuLaden();
+      const nachgebucht = res.gebucht > 0 ? ` — ${res.gebucht} fällige Buchung(en) angelegt.` : "";
+      flash((editId != null ? "Einnahme aktualisiert." : `„${name}“ angelegt.`) + nachgebucht);
+    });
   }
 
   function edit(e: Einnahme) {
@@ -122,7 +131,7 @@ export function Einnahmen() {
     setFormError(null);
     setForm({
       name: e.name,
-      betrag: String(e.betrag).replace(".", ","),
+      betrag: alsEingabe(e.betrag),
       tag: String(e.tag),
       kategorie: e.kategorie ?? "",
       konto: e.konto ?? "",
@@ -134,17 +143,21 @@ export function Einnahmen() {
   }
 
   async function umschalten(e: Einnahme) {
-    await hh.updateEinnahme(e.id, { ...e, aktiv: !e.aktiv });
-    await laden();
-    flash(e.aktiv ? `„${e.name}“ pausiert — wird nicht mehr gebucht.` : `„${e.name}“ läuft wieder.`);
+    await ausfuehren(async () => {
+      await hh.updateEinnahme(e.id, { ...e, aktiv: !e.aktiv });
+      await laden();
+      flash(e.aktiv ? `„${e.name}“ pausiert — wird nicht mehr gebucht.` : `„${e.name}“ läuft ab diesem Monat wieder. Die Monate der Pause werden nicht nachgebucht.`);
+    });
   }
 
   async function jetztBuchen(e: Einnahme) {
-    const res = await hh.einnahmeJetzt(e.id);
-    await laden();
-    flash(res.gebucht > 0
-      ? `${euro(e.betrag)} gebucht.`
-      : "Für diesen Monat ist schon gebucht (auch eine Buchung von Hand mit gleichem Namen zählt).");
+    await ausfuehren(async () => {
+      const res = await hh.einnahmeJetzt(e.id);
+      await laden();
+      flash(res.gebucht > 0
+        ? `${euro(e.betrag)} gebucht.`
+        : "Für diesen Monat ist schon gebucht (auch eine Buchung von Hand mit gleichem Namen zählt).");
+    });
   }
 
   async function loeschen(e: Einnahme) {
@@ -155,9 +168,11 @@ export function Einnahmen() {
       danger: true,
     });
     if (!ok) return;
-    await hh.removeEinnahme(e.id);
-    await laden();
-    flash("Einnahme gelöscht.");
+    await ausfuehren(async () => {
+      await hh.removeEinnahme(e.id);
+      await laden();
+      flash("Einnahme gelöscht.");
+    });
   }
 
   // --- Sondereinnahme ------------------------------------------------------
@@ -165,24 +180,26 @@ export function Einnahmen() {
   async function sonderBuchen(e: React.FormEvent) {
     e.preventDefault();
     if (!sonder.datum) { setSonderError("Bitte ein Datum angeben."); return; }
-    const betrag = parseBetrag(sonder.betrag);
+    const betrag = leseZahl(sonder.betrag);
     if (!Number.isFinite(betrag) || betrag <= 0) {
       setSonderError("Bitte einen Betrag größer als 0 angeben.");
       sonderBetragRef.current?.focus();
       return;
     }
-    await hh.createBuchung({
-      datum: sonder.datum, art: "eingang", betrag,
-      kategorie: sonder.kategorie || null,
-      empfaenger: sonder.name.trim() || null,
-      konto: sonder.konto || null,
-      notiz: sonder.notiz || null,
+    await ausfuehren(async () => {
+      await hh.createBuchung({
+        datum: sonder.datum, art: "eingang", betrag,
+        kategorie: sonder.kategorie || null,
+        empfaenger: sonder.name.trim() || null,
+        konto: sonder.konto || null,
+        notiz: sonder.notiz || null,
+      });
+      setSonder({ ...leereSondereinnahme(), konto: sonder.konto });
+      setSonderError(null);
+      await laden();
+      auswahlNeuLaden();
+      flash(`Sondereinnahme über ${euro(betrag)} gebucht.`);
     });
-    setSonder({ ...leereSondereinnahme(), konto: sonder.konto });
-    setSonderError(null);
-    await laden();
-    auswahlNeuLaden();
-    flash(`Sondereinnahme über ${euro(betrag)} gebucht.`);
   }
 
   async function sonderLoeschen(b: Buchung) {
@@ -192,9 +209,11 @@ export function Einnahmen() {
       confirmLabel: "Löschen", danger: true,
     });
     if (!ok) return;
-    await hh.removeBuchung(b.id);
-    await laden();
-    flash("Buchung gelöscht.");
+    await ausfuehren(async () => {
+      await hh.removeBuchung(b.id);
+      await laden();
+      flash("Buchung gelöscht.");
+    });
   }
 
   return (
@@ -204,7 +223,7 @@ export function Einnahmen() {
         <div className="hh-kachel gross">
           <span className="hh-lbl">Feste Einnahmen</span>
           <span className="hh-wert grad">{summary ? euro(summary.einnahmenProMonat) : "—"}</span>
-          <span className="hh-sub">{liste.filter((e) => e.aktiv).length} aktive pro Monat</span>
+          <span className="hh-sub">{liste.filter(laeuftJetzt).length} aktive pro Monat</span>
         </div>
         <div className="hh-kachel">
           <span className="hh-lbl">Fixkosten</span>
@@ -246,7 +265,7 @@ export function Einnahmen() {
           <input type="month" value={form.ende} onChange={(ev) => upd({ ende: ev.target.value })} />
         </label>
         <input className="wide" placeholder="Notiz" value={form.notiz} onChange={(ev) => upd({ notiz: ev.target.value })} />
-        <button className="btn" type="submit">{editId != null ? "Speichern" : <><Icon name="plus" /> Hinzufügen</>}</button>
+        <button className="btn" type="submit" disabled={laeuft}>{editId != null ? "Speichern" : <><Icon name="plus" /> Hinzufügen</>}</button>
         {editId != null && (
           <button type="button" className="btn ghost" onClick={() => { setEditId(null); setFormError(null); setForm(leeresFormular()); }}>
             Abbrechen
@@ -283,12 +302,12 @@ export function Einnahmen() {
                 {e.zuletzt ? `zuletzt ${periodeLabel(e.zuletzt.periode)}` : "noch nie"}
               </span>
               <span className="cell-actions">
-                <button className="icon-btn" title="Diesen Monat sofort buchen" onClick={() => jetztBuchen(e)} disabled={!e.aktiv}><Icon name="export" /></button>
-                <button className="icon-btn" title={e.aktiv ? "Pausieren" : "Wieder aktivieren"} onClick={() => umschalten(e)}>
+                <button className="icon-btn" title="Diesen Monat sofort buchen" onClick={() => jetztBuchen(e)} disabled={!e.aktiv || laeuft}><Icon name="export" /></button>
+                <button className="icon-btn" title={e.aktiv ? "Pausieren" : "Wieder aktivieren"} onClick={() => umschalten(e)} disabled={laeuft}>
                   {e.aktiv ? <Icon name="pause" /> : <Icon name="abspielen" />}
                 </button>
                 <button className="icon-btn" title="Bearbeiten" onClick={() => edit(e)}><Icon name="bearbeiten" /></button>
-                <button className="icon-btn danger" title="Löschen" onClick={() => loeschen(e)}><Icon name="loeschen" /></button>
+                <button className="icon-btn danger" title="Löschen" onClick={() => loeschen(e)} disabled={laeuft}><Icon name="loeschen" /></button>
               </span>
             </li>
           ))}
@@ -314,7 +333,7 @@ export function Einnahmen() {
           <Waehler wert={sonder.kategorie} onWahl={(v) => updSonder({ kategorie: v })} liste={kategorien} platzhalter="Kategorie" className="hh-waehler" />
           <Waehler wert={sonder.konto} onWahl={(v) => updSonder({ konto: v })} liste={konten} platzhalter="Konto" className="hh-waehler" />
           <input className="wide" placeholder="Notiz" value={sonder.notiz} onChange={(ev) => updSonder({ notiz: ev.target.value })} />
-          <button className="btn" type="submit"><Icon name="plus" /> Buchen</button>
+          <button className="btn" type="submit" disabled={laeuft}><Icon name="plus" /> Buchen</button>
         </form>
         {sonderError && <div className="form-error" role="alert"><Icon name="warnung" /> {sonderError}</div>}
       </div>
@@ -344,7 +363,7 @@ export function Einnahmen() {
                   <td>{b.konto ?? "–"}</td>
                   <td className="cell-note">{b.notiz}</td>
                   <td className="cell-actions">
-                    <button className="icon-btn danger" title="Löschen" onClick={() => sonderLoeschen(b)}><Icon name="loeschen" /></button>
+                    <button className="icon-btn danger" title="Löschen" onClick={() => sonderLoeschen(b)} disabled={laeuft}><Icon name="loeschen" /></button>
                   </td>
                 </tr>
               ))}

@@ -1,11 +1,12 @@
-import { api } from "../../core/api";
+import { api, NichtAngemeldet } from "../../core/api";
 // Dokumente leihen sich die Verschluesselung des Tresors — bewusst dieselbe,
 // nicht eine zweite. Dieselbe Ueberlegung wie bei den Notizen: ein zweites
 // Master-Passwort waere ein zweiter Zettel, den man verlieren kann. Der
 // Schluessel bleibt im Tresor (`vault.ts`); wer ihn sperrt, sperrt auch hier.
 import {
-  entschluesseln, entschluesselnBytes, verschluesseln, verschluesselnBytes,
+  entschluesseln, entschluesselnBytes, istChiffrat, verschluesseln, verschluesselnBytes,
 } from "../tresor/crypto";
+import { dateiAnfrage } from "../tresor/dateien";
 
 const base = "/dokumente";
 
@@ -20,12 +21,20 @@ export interface DateiRoh {
   typ: string;
   /** Klartextgroesse in Bytes. */
   groesse: number;
+  /** Ob DIESE Datei verschluesselt ist. Danach wird gelesen, nicht nach dem Dokument. */
+  verschluesselt: number;
   created_at: string;
 }
 
 /** Dieselbe Datei mit lesbarem Namen. */
-export interface Datei extends Omit<DateiRoh, "dateiname"> {
+export interface Datei extends Omit<DateiRoh, "dateiname" | "verschluesselt"> {
   name: string;
+  chiffriert: boolean;
+  /**
+   * Wie oft verschluesselt. Mehr als einmal kommt nur bei Dateien vor, die ein
+   * abgebrochenes Umstellen in einer frueheren Fassung zurueckgelassen hat.
+   */
+  lagen: number;
 }
 
 /**
@@ -141,15 +150,20 @@ export async function zumSenden(e: Entwurf, key: CryptoKey | null): Promise<Reco
   };
 }
 
-/** Der Dateiname faehrt bei verschluesselten Dokumenten selbst als Chiffrat. */
-async function dateiKlartext(d: DateiRoh, key: CryptoKey | null, chiffriert: boolean): Promise<Datei> {
-  const { dateiname, ...rest } = d;
-  if (!chiffriert) return { ...rest, name: dateiname };
-  if (!key) return { ...rest, name: "Verschlüsselte Datei" };
+/** Der Dateiname faehrt bei verschluesselten Dateien selbst als Chiffrat. */
+async function dateiKlartext(d: DateiRoh, key: CryptoKey | null): Promise<Datei> {
+  const { dateiname, verschluesselt, ...rest } = d;
+  if (!verschluesselt) return { ...rest, name: dateiname, chiffriert: false, lagen: 0 };
+  if (!key) return { ...rest, name: "Verschlüsselte Datei", chiffriert: true, lagen: 1 };
   try {
-    return { ...rest, name: await entschluesseln(key, dateiname) };
+    let name = await entschluesseln(key, dateiname);
+    let lagen = 1;
+    // Name und Inhalt wurden immer gemeinsam verschluesselt: Kommt unter dem
+    // Namen noch ein Chiffrat zum Vorschein, steckt auch der Inhalt doppelt.
+    for (; lagen < 5 && istChiffrat(name); lagen++) name = await entschluesseln(key, name);
+    return { ...rest, name, chiffriert: true, lagen };
   } catch {
-    return { ...rest, name: "unlesbar" };
+    return { ...rest, name: "unlesbar", chiffriert: true, lagen: 1 };
   }
 }
 
@@ -159,14 +173,13 @@ async function dateiKlartext(d: DateiRoh, key: CryptoKey | null, chiffriert: boo
  * Schloss zeigen kann statt Zeichensalat.
  */
 export async function zumAnzeigen(r: DokumentRoh, key: CryptoKey | null): Promise<Dokument> {
-  if (!r.verschluesselt) {
-    return { ...r, dateien: await Promise.all(r.dateien.map((d) => dateiKlartext(d, null, false))) };
-  }
+  const dateien = await Promise.all(r.dateien.map((d) => dateiKlartext(d, key)));
+  if (!r.verschluesselt) return { ...r, dateien };
   if (!key) {
     return {
       ...r,
       titel: "", ablageort: "", notiz: "",
-      dateien: await Promise.all(r.dateien.map((d) => dateiKlartext(d, null, true))),
+      dateien: dateien.map((d) => ({ ...d, name: "Verschlüsselte Datei" })),
       zu: true,
     };
   }
@@ -176,11 +189,11 @@ export async function zumAnzeigen(r: DokumentRoh, key: CryptoKey | null): Promis
       titel: await entschluesseln(key, r.titel),
       ablageort: r.ablageort ? await entschluesseln(key, r.ablageort) : "",
       notiz: r.notiz ? await entschluesseln(key, r.notiz) : "",
-      dateien: await Promise.all(r.dateien.map((d) => dateiKlartext(d, key, true))),
+      dateien,
     };
   } catch {
     // Ein einzelnes kaputtes Chiffrat darf nicht die ganze Liste verschlucken.
-    return { ...r, titel: "", ablageort: "", notiz: "", dateien: [], defekt: true };
+    return { ...r, titel: "", ablageort: "", notiz: "", dateien, defekt: true };
   }
 }
 
@@ -212,8 +225,9 @@ function nachB64(text: string): string {
   return btoa(roh);
 }
 
+/** `ersetzt` nennt die Datei, an deren Stelle diese tritt — in einem Zug. */
 export async function dateiHochladen(
-  dokumentId: number, datei: File, chiffriert: boolean, key: CryptoKey | null
+  dokumentId: number, datei: File, chiffriert: boolean, key: CryptoKey | null, ersetzt?: number
 ): Promise<DateiRoh> {
   if (datei.size > MAX_DATEI_BYTES) throw new Error("Die Datei ist größer als 64 MB.");
   if (chiffriert && !key) throw new Error("Der Tresor ist verschlossen.");
@@ -225,7 +239,7 @@ export async function dateiHochladen(
   // Base64, weil ein HTTP-Kopf nur Latin-1 kann.
   const name = chiffriert ? await verschluesseln(key!, datei.name) : nachB64(datei.name);
 
-  const res = await fetch(`/api${base}/${dokumentId}/dateien`, {
+  const res = await dateiAnfrage(`${base}/${dokumentId}/dateien`, "Hochladen fehlgeschlagen", {
     method: "POST",
     headers: {
       "Content-Type": "application/octet-stream",
@@ -233,12 +247,10 @@ export async function dateiHochladen(
       "X-Datei-Typ": datei.type || "application/octet-stream",
       "X-Datei-Groesse": String(datei.size),
       ...(chiffriert ? { "X-Datei-Chiffre": "1" } : {}),
+      ...(ersetzt != null ? { "X-Datei-Ersetzt": String(ersetzt) } : {}),
     },
     body: koerper as BodyInit,
   });
-  if (!res.ok) {
-    throw new Error((await res.json().catch(() => null))?.error ?? "Hochladen fehlgeschlagen");
-  }
   return res.json();
 }
 
@@ -267,41 +279,75 @@ export async function dokumentAusDatei(
   return id;
 }
 
+/** Passt die Datei noch nicht zum Dokument, zu dem sie gehoert? */
+export const mussUmgestelltWerden = (d: Datei, soll: boolean): boolean =>
+  d.chiffriert !== soll || d.lagen > 1;
+
 /**
- * Alle Dateien eines Dokuments von Klartext auf Chiffrat umstellen (oder
- * zurueck).
+ * Bringt alle Dateien eines Dokuments in den Zustand, den das Dokument hat.
  *
  * Ohne das waere der Schalter „Verschlüsseln" eine Luege: Titel und Notiz
- * wuerden zu Chiffrat, die Dateien blieben im Klartext liegen — und beim
- * naechsten Oeffnen versuchte die Ansicht, sie zu entschluesseln, und
- * scheiterte. Der Server kann das nicht tun; er kennt den Schluessel nicht.
+ * wuerden zu Chiffrat, die Dateien blieben im Klartext liegen. Der Server kann
+ * das nicht tun; er kennt den Schluessel nicht.
  *
- * Erst hochladen, dann die alte Fassung loeschen. Andersherum waere die Datei
- * bei einem Fehler mittendrin verloren.
+ * Gefragt wird der Server nach dem Stand von JETZT und nicht die Liste in der
+ * Ansicht: Nach einem Abbruch ist die veraltet, und ein zweiter Anlauf soll
+ * genau dort weitermachen, wo der erste stehen blieb.
  */
-export async function dateienUmschluesseln(
-  dokumentId: number, dateien: Datei[], vorher: boolean, nachher: boolean, key: CryptoKey | null
+export async function dateienAngleichen(
+  dokumentId: number, soll: boolean, key: CryptoKey | null,
+  fortschritt: (nummer: number, von: number) => void = () => {}
 ): Promise<void> {
-  if (vorher === nachher || dateien.length === 0) return;
-  for (const alt of dateien) {
-    const blob = await dateiHolen(alt, vorher, key);
-    const neu = new File([blob], alt.name, { type: alt.typ || "application/octet-stream" });
-    await dateiHochladen(dokumentId, neu, nachher, key);
-    await dk.dateiLoeschen(alt.id);
+  const roh = await dk.eine(dokumentId);
+  const dateien = await Promise.all(roh.dateien.map((d) => dateiKlartext(d, key)));
+  const offen = dateien.filter((d) => mussUmgestelltWerden(d, soll));
+  if (offen.length > 0 && !key) throw new Error("Dafür muss der Tresor offen sein.");
+  for (const [i, alt] of offen.entries()) {
+    fortschritt(i + 1, offen.length);
+    const inhalt = await dateiHolen(alt, key);
+    const neu = new File([inhalt], alt.name, { type: alt.typ || "application/octet-stream" });
+    await dateiHochladen(dokumentId, neu, soll, key, alt.id);
   }
 }
 
-/** Holt eine Datei und gibt sie lesbar als Blob zurueck. */
-export async function dateiHolen(
-  datei: Datei, chiffriert: boolean, key: CryptoKey | null
-): Promise<Blob> {
-  const res = await fetch(`/api${base}/dateien/${datei.id}`);
-  if (!res.ok) throw new Error("Die Datei ist nicht mehr da.");
-  const roh = await res.arrayBuffer();
-  const typ = datei.typ || "application/octet-stream";
-  if (!chiffriert) return new Blob([roh], { type: typ });
+/**
+ * Ein Dokument speichern und seine Dateien nachziehen.
+ *
+ * Die Reihenfolge ist Absicht: Der Server prueft alle Grenzen beim Speichern
+ * des Eintrags. Lehnt er ab, ist noch keine Datei angefasst. Bricht es danach
+ * ab, bleibt jede Datei lesbar, weil an ihr selbst steht, ob sie verschluesselt
+ * ist — und erneutes Speichern holt den Rest nach.
+ */
+export async function dokumentAendern(
+  id: number, e: Entwurf, key: CryptoKey | null,
+  fortschritt?: (nummer: number, von: number) => void
+): Promise<void> {
+  await dk.aendernRoh(id, await zumSenden(e, key));
+  try {
+    await dateienAngleichen(id, e.verschluesselt, key, fortschritt);
+  } catch (fehler) {
+    if (fehler instanceof NichtAngemeldet) throw fehler;
+    const grund = fehler instanceof TypeError ? "Der Server antwortet nicht." : (fehler as Error).message;
+    throw new Error(
+      `Der Eintrag ist gespeichert, aber noch nicht jede Datei ist umgestellt. ${grund} ` +
+      "Bitte noch einmal speichern, dann geht es an dieser Stelle weiter."
+    );
+  }
+}
+
+/** Holt eine Datei und gibt ihren lesbaren Inhalt zurueck. */
+export async function dateiHolen(datei: Datei, key: CryptoKey | null): Promise<ArrayBuffer> {
+  const res = await dateiAnfrage(`${base}/dateien/${datei.id}`, "Die Datei ist nicht mehr da.");
+  let inhalt = await res.arrayBuffer();
+  if (!datei.chiffriert) return inhalt;
   if (!key) throw new Error("Der Tresor ist verschlossen.");
-  return new Blob([await entschluesselnBytes(key, roh)], { type: typ });
+  try {
+    for (let i = 0; i < datei.lagen; i++) inhalt = await entschluesselnBytes(key, inhalt);
+    return inhalt;
+  } catch {
+    // Der Browser nennt beim Entschluesseln keinen Grund — der Satz muss von hier kommen.
+    throw new Error("Diese Datei lässt sich mit dem aktuellen Schlüssel nicht entschlüsseln.");
+  }
 }
 
 // --- Kleinkram fuer die Anzeige ------------------------------------------
@@ -311,12 +357,38 @@ export const OHNE_TITEL = "Ohne Titel";
 /**
  * Kann der Browser das selbst zeigen?
  *
- * Bewusst knapp gehalten: PDF und Bilder deckt jeder Browser von sich aus ab.
- * Alles andere waere ein eingebauter Betrachter fuer Formate, die auf dem
- * Rechner ohnehin ein besseres Programm haben.
+ * Bewusst knapp gehalten: PDF und die gaengigen Bildformate deckt jeder
+ * Browser von sich aus ab. Alles andere waere ein eingebauter Betrachter fuer
+ * Formate, die auf dem Rechner ohnehin ein besseres Programm haben.
  */
-export function istVorschaubar(typ: string): boolean {
-  return typ === "application/pdf" || typ.startsWith("image/");
+const ZEIGBAR = new Set([
+  "application/pdf", "image/svg+xml",
+  "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp", "image/x-icon",
+]);
+
+/** Der gespeicherte Typ, ohne Beiwerk wie `; charset=utf-8`. */
+const reinerTyp = (typ: string) => typ.split(";")[0].trim().toLowerCase();
+
+export const istVorschaubar = (typ: string): boolean => ZEIGBAR.has(reinerTyp(typ));
+
+/**
+ * Als was sich eine Datei im Betrachter ausgeben darf.
+ *
+ * Eine `blob:`-Adresse gehoert zum Ursprung dieser Anwendung. Truege sie den
+ * Typ `text/html` oder `image/svg+xml`, liefe ein Skript in der Datei mit
+ * allen Rechten der angemeldeten Seite, sobald jemand sie in einem eigenen Tab
+ * oeffnet. Deshalb bekommt eine `blob:`-Adresse nur Typen, die kein Skript
+ * tragen koennen; ein SVG geht als `data:`-Adresse in das `<img>`, denn die
+ * hat ueberhaupt keinen Ursprung.
+ */
+export function anzeigeArt(typ: string): { art: "bild" | "pdf"; adresse: "blob" | "data"; typ: string } | null {
+  const rein = reinerTyp(typ);
+  if (!ZEIGBAR.has(rein)) return null;
+  return {
+    art: rein === "application/pdf" ? "pdf" : "bild",
+    adresse: rein === "image/svg+xml" ? "data" : "blob",
+    typ: rein,
+  };
 }
 
 export function groesseText(bytes: number): string {
@@ -333,13 +405,6 @@ export function datumDe(iso: string | null): string {
   if (!iso) return "—";
   const [j, m, t] = iso.split("-");
   return t ? `${t}.${m}.${j}` : iso;
-}
-
-/** Lokales Heute als YYYY-MM-DD. `toISOString()` waere UTC (siehe CLAUDE.md). */
-export function heuteLokal(): string {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
 /** Wie viele Tage noch bis zum Datum? Negativ heisst: schon vorbei. */

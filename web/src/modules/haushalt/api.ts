@@ -1,4 +1,5 @@
 import { api } from "../../core/api";
+import { heuteLokal } from "../../core/eingabe";
 
 export type FristEinheit = "tage" | "wochen" | "monate";
 export type VertragStatus = "dringend" | "bald" | "offen" | "verpasst" | "ausgelaufen";
@@ -161,12 +162,27 @@ export interface ImportZeile {
   notiz: string | null;
   kategorie: string | null;
   status: ImportStatus;
-  /** Bei „erfasst": die von Hand angelegte Buchung, die vermutlich dieselbe ist. */
-  treffer: { id: number; datum: string; empfaenger: string | null } | null;
+  /** Bei „erfasst": die Buchung, die vermutlich dieselbe ist. Nicht `sicher` heißt: nur ein Verdacht. */
+  treffer: { id: number; datum: string; betrag: number; empfaenger: string | null; sicher: boolean } | null;
   /** Haushaltsdatum, wenn die Zahlung zum Folgemonat gehört (Bank bucht am 28.–31.). */
   buchen_am: string | null;
   /** Warum sie in den Folgemonat gehört — für die Anzeige. */
   grund: string | null;
+  /** Vermutlich die wiederkehrende Einnahme dieses Monats. Dann bucht die Regel ihn nicht noch einmal. */
+  einnahme: { id: number; name: string; periode: string; sicher: boolean } | null;
+  /** Die schon importierte Buchung — bei „neu" steht sie auf einem anderen Konto. */
+  bekannt: { datum: string; empfaenger: string | null; konto: string | null } | null;
+}
+
+type EinnahmeWahl = { einnahme: { id: number; periode: string } | null; ohne_regel: boolean };
+
+/** Was nach der Vorschau wirklich geschrieben werden soll. */
+export interface ImportAuftrag {
+  konto: string | null;
+  zeilen: (Pick<ImportZeile, "ref" | "datum" | "art" | "betrag" | "empfaenger" | "notiz" | "kategorie" | "buchen_am">
+    & EinnahmeWahl & { trotzdem: boolean })[];
+  zuordnen: (EinnahmeWahl & { buchung_id: number; ref: string; bank_datum: string; betrag?: number })[];
+  loeschen: number[];
 }
 
 /** Handbuchung im gewählten Zeitraum, zu der der Auszug nichts kennt. */
@@ -186,6 +202,8 @@ export interface ImportVorschau {
   spalten: { datum: string; betrag: string; empfaenger: string | null; zweck: string | null };
   uebersprungen: number;
   nichtGebucht: number;
+  /** Umsätze in anderer Währung — sie werden nur gezählt, nicht gebucht. */
+  fremdwaehrung: { anzahl: number; waehrungen: string[] };
   datei: { von: string; bis: string; zeilen: number };
   von: string;
   bis: string;
@@ -231,18 +249,15 @@ export const hh = {
 
   importVorschau: (b: { text: string; von?: string; bis?: string; konto?: string }) =>
     api<ImportVorschau>(`${base}/import/vorschau`, { method: "POST", body: JSON.stringify(b) }),
-  importieren: (b: {
-    konto: string | null;
-    zeilen: Omit<ImportZeile, "status" | "treffer" | "grund">[];
-    zuordnen: { buchung_id: number; ref: string; bank_datum: string }[];
-    loeschen: number[];
-  }) =>
-    api<{ angelegt: number; doppelt: number; zugeordnet: number; geloescht: number; verschoben: number }>(
+  importieren: (b: ImportAuftrag) =>
+    api<{ angelegt: number; doppelt: number; zugeordnet: number; geloescht: number; verschoben: number; einnahmen: number }>(
       `${base}/import`, { method: "POST", body: JSON.stringify(b) }
     ),
 
   buchungen: (from: string, to: string) =>
     api<Buchung[]>(`${base}/buchungen?from=${from}&to=${to}`),
+  /** Buchungen mit unmöglichem Datum — sie stehen in keinem Monat. */
+  unstimmig: () => api<Buchung[]>(`${base}/buchungen/unstimmig`),
   createBuchung: (b: Partial<Buchung>) =>
     api<{ id: number }>(`${base}/buchungen`, { method: "POST", body: JSON.stringify(b) }),
   updateBuchung: (id: number, b: Partial<Buchung>) =>
@@ -297,17 +312,6 @@ export interface Vorschlaege {
   empfaenger: string[];
   kategorien: string[];
   konten: string[];
-}
-
-/**
- * "1.234,56" -> 1234.56, "12,50" -> 12.5, "12.50" -> 12.5. NaN bei Unsinn.
- * Punkte gelten nur dann als Tausendertrenner, wenn auch ein Komma da ist —
- * sonst waere die englische Schreibweise 12.50 stillschweigend 1250.
- */
-export function parseBetrag(s: string): number {
-  const t = s.trim().replace(/\s|€/g, "");
-  if (!t) return NaN;
-  return Number(t.includes(",") ? t.replace(/\./g, "").replace(",", ".") : t);
 }
 
 export const FRIST_EINHEITEN: { wert: FristEinheit; label: string }[] = [
@@ -401,16 +405,11 @@ const PRO_MONAT: Record<Intervall, number> = {
 export const monatsAnteil = (f: Pick<Fixkost, "betrag" | "intervall">) =>
   f.betrag * (PRO_MONAT[f.intervall] ?? 1);
 
-export const euro = (n: number) =>
-  n.toLocaleString("de-DE", { style: "currency", currency: "EUR" });
+/** Auf Cent gerundet; das `+ 0` macht aus -0 eine 0. */
+export const cent = (n: number) => Math.round(n * 100) / 100 + 0;
 
-/**
- * Heutiges Datum als YYYY-MM-DD in *lokaler* Zeit.
- * NICHT toISOString() nehmen: das rechnet nach UTC um und liefert nachts
- * zwischen 00:00 und 02:00 (MESZ) noch den Vortag.
- */
-export function heuteLokal(): string {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-}
+export const euro = (n: number) =>
+  cent(n).toLocaleString("de-DE", { style: "currency", currency: "EUR" });
+
+/** Ein Betrag, wie er im Eingabefeld steht: 12.5 -> „12,5". */
+export const alsEingabe = (n: number) => String(n).replace(".", ",");

@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { hh, euro, datumLabel, type ImportVorschau, type ImportZeile } from "./api";
+import { hh, euro, datumLabel, periodeLabel, type ImportVorschau } from "./api";
+import { alsAuftrag, ersterDanach, FRUEH_AB_TAG, korrektur, vorbelegt, type Zeile } from "./importAuswahl";
 import { Icon } from "../../core/Icon";
+import { fehlerSatz, useAktion } from "../../core/aktion";
 import { useKategorien, useKonten, auswahlNeuLaden } from "./auswahl";
 import { Waehler } from "./Waehler";
 
@@ -14,37 +16,54 @@ async function leseText(datei: File): Promise<string> {
   }
 }
 
-// Die Grenze des Servers liegt bei 1 MB JSON — das ist ein Jahr Umsätze mit Luft.
-const MAX_BYTES = 900_000;
-// Ab diesem Tag im Monat darf eine Zahlung in den Folgemonat geschoben werden.
-// Muss zu FRUEH_AB_TAG im Server passen.
-const FRUEH_AB_TAG = 24;
+// Der Server nimmt für den Import 10 MB JSON an. Vier Megabyte CSV sind mehrere
+// Jahre Umsätze und bleiben auch als JSON darunter.
+const MAX_BYTES = 4_000_000;
+// So viele Zeilen stehen auf einmal in der Tabelle. Mehrere Tausend Eingabefelder
+// machten die Seite sonst sekundenlang unbedienbar.
+const ZEILEN_JE_SEITE = 300;
 
 const MONATE = ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"];
 
-function ersterDanach(iso: string): string {
-  const [j, m] = iso.split("-").map(Number);
-  return m === 12 ? `${j + 1}-01-01` : `${j}-${String(m + 1).padStart(2, "0")}-01`;
-}
 function monatsende(jm: string): string {
   const [j, m] = jm.split("-").map(Number);
   return `${jm}-${String(new Date(j, m, 0).getDate()).padStart(2, "0")}`;
 }
-/** Alle Monate (YYYY-MM) zwischen zwei Tagen, beide eingeschlossen. */
+/** Die Monate (YYYY-MM) zwischen zwei Tagen, höchstens die letzten 36. */
 function monateZwischen(von: string, bis: string): string[] {
   const out: string[] = [];
   let [j, m] = von.split("-").map(Number);
   const ziel = bis.slice(0, 7);
-  for (let i = 0; i < 36; i++) {
+  for (let i = 0; i < 1200; i++) {
     const jm = `${j}-${String(m).padStart(2, "0")}`;
     out.push(jm);
     if (jm >= ziel) break;
     m++; if (m > 12) { m = 1; j++; }
   }
-  return out;
+  return out.slice(-36);
 }
 
-type Zeile = ImportZeile & { an: boolean; folge: boolean };
+/** Die letzte Spalte: wie die Zeile eingeordnet ist, und was mit ihr geschieht. */
+function Stand({ z, konto }: { z: Zeile; konto: string }) {
+  const anderswo = z.bekannt?.konto && z.bekannt.konto !== konto ? z.bekannt.konto : null;
+  if (z.status === "importiert")
+    return <>{z.an ? "schon importiert, wird noch einmal gebucht" : `schon importiert${anderswo ? ` auf „${anderswo}“` : ""}`}</>;
+  if (z.status === "neu")
+    return <>neu{z.folge && z.grund ? ` · ${z.grund}` : ""}{anderswo && ` · Die gleiche Zeile steht schon auf „${anderswo}“.`}</>;
+  if (!z.treffer) return null;
+  const { treffer } = z;
+  const als = treffer.empfaenger ? ` als ${treffer.empfaenger}` : "";
+  if (!treffer.sicher)
+    return <>vielleicht schon erfasst{als}: {euro(treffer.betrag)} am {datumLabel(treffer.datum)}. {z.an ? "Wird trotzdem gebucht." : "Wird nicht gebucht."}</>;
+  const neu = korrektur(z);
+  return (
+    <>
+      schon erfasst{als}
+      {treffer.datum.slice(0, 7) !== z.datum.slice(0, 7) && " (Monatswechsel)"}
+      {z.an ? ", wird noch einmal gebucht" : neu != null && ` · Betrag wird berichtigt: ${euro(treffer.betrag)} → ${euro(neu)}`}
+    </>
+  );
+}
 
 /**
  * Umsätze aus einer CSV des Onlinebankings übernehmen. Liest, zeigt vorher
@@ -68,7 +87,11 @@ export function Import({ onFertig, onSchliessen }: {
   const [zeilen, setZeilen] = useState<Zeile[]>([]);
   const [weg, setWeg] = useState<Set<number>>(new Set());
   const [fehler, setFehler] = useState<string | null>(null);
-  const [laeuft, setLaeuft] = useState(false);
+  const [laedt, setLaedt] = useState(false);
+  // Die Vorschau passt nicht mehr zu Zeitraum und Konto, weil das Neuladen scheiterte.
+  const [veraltet, setVeraltet] = useState(false);
+  const [sichtbar, setSichtbar] = useState(ZEILEN_JE_SEITE);
+  const { laeuft: speichert, ausfuehren } = useAktion(setFehler);
   // Was er in einer Zeile geändert hat, soll einen neuen Zeitraum überleben.
   const bisher = useRef(new Map<string, Zeile>());
 
@@ -76,39 +99,37 @@ export function Import({ onFertig, onSchliessen }: {
     if (!f) return;
     setFehler(null);
     setVorschau(null);
+    setText(null);
     bisher.current.clear();
     if (f.size > MAX_BYTES) {
-      setFehler("Die Datei ist zu groß. Bitte einen kürzeren Zeitraum exportieren (höchstens etwa ein Jahr).");
+      setFehler("Die Datei ist größer als 4 MB. Bitte einen kürzeren Zeitraum exportieren, zum Beispiel Jahr für Jahr.");
       return;
     }
     setVon("");
     setBis("");
-    setText(await leseText(f));
+    try { setText(await leseText(f)); }
+    catch { setFehler("Die Datei lässt sich nicht lesen."); }
   }
 
   // Vorschau neu holen, sobald Datei, Zeitraum oder Konto wechseln.
   useEffect(() => {
     if (text == null) return;
     let aktuell = true;
-    setLaeuft(true);
+    setLaedt(true);
     hh.importVorschau({ text, von: von || undefined, bis: bis || undefined, konto: konto || undefined })
       .then((v) => {
         if (!aktuell) return;
         setFehler(null);
+        setVeraltet(false);
         setVorschau(v);
         if (!von) setVon(v.von);
         if (!bis) setBis(v.bis);
-        // Vorbelegt ist nur, was wirklich neu ist. Was schon von Hand erfasst
-        // scheint, bleibt aus — doppelt gebucht ist schlimmer als vergessen.
-        setZeilen(v.zeilen.map((z) => {
-          const alt = bisher.current.get(z.ref);
-          if (alt && alt.status === z.status) return { ...z, an: alt.an, folge: alt.folge, empfaenger: alt.empfaenger, kategorie: alt.kategorie };
-          return { ...z, an: z.status === "neu", folge: !!z.buchen_am };
-        }));
+        setZeilen(v.zeilen.map((z) => vorbelegt(z, bisher.current.get(z.ref))));
+        setSichtbar(ZEILEN_JE_SEITE);
         setWeg((alt) => new Set([...alt].filter((id) => v.nurImBuch.some((n) => n.id === id))));
       })
-      .catch((e) => { if (aktuell) setFehler((e as Error).message); })
-      .finally(() => { if (aktuell) setLaeuft(false); });
+      .catch((e) => { if (aktuell) { setFehler(fehlerSatz(e)); setVeraltet(true); } })
+      .finally(() => { if (aktuell) setLaedt(false); });
     return () => { aktuell = false; };
   }, [text, von, bis, konto]);
 
@@ -117,10 +138,12 @@ export function Import({ onFertig, onSchliessen }: {
   }, [zeilen]);
 
   const zahl = useMemo(() => {
-    const n = { neu: 0, erfasst: 0, importiert: 0, an: 0, folge: 0 };
+    const n = { neu: 0, erfasst: 0, vielleicht: 0, importiert: 0, an: 0, zuordnen: 0 };
     for (const z of zeilen) {
-      n[z.status]++;
-      if (z.an && z.status !== "importiert") { n.an++; if (z.folge) n.folge++; }
+      const vage = z.status === "erfasst" && !z.treffer?.sicher;
+      n[vage ? "vielleicht" : z.status]++;
+      if (z.an) n.an++;
+      else if (z.status === "erfasst" && !vage) n.zuordnen++;
     }
     return n;
   }, [zeilen]);
@@ -131,34 +154,17 @@ export function Import({ onFertig, onSchliessen }: {
   const monate = vorschau ? monateZwischen(vorschau.datei.von, vorschau.datei.bis) : [];
   const ganzeDatei = vorschau && von === vorschau.datei.von && bis === vorschau.datei.bis;
 
-  async function uebernehmen() {
-    setLaeuft(true);
-    try {
-      const r = await hh.importieren({
-        konto: konto || null,
-        zeilen: zeilen
-          .filter((z) => z.an && z.status !== "importiert")
-          .map(({ ref, datum, art, betrag, empfaenger, notiz, kategorie, folge }) =>
-            ({ ref, datum, art, betrag, empfaenger, notiz, kategorie, buchen_am: folge ? ersterDanach(datum) : null })),
-        // Abgewählte Treffer gelten als „hab ich schon" — die Buchung merkt
-        // sich die Auszugszeile und taucht beim nächsten Import nicht wieder auf.
-        zuordnen: zeilen
-          .filter((z) => !z.an && z.status === "erfasst" && z.treffer)
-          .map((z) => ({ buchung_id: z.treffer!.id, ref: z.ref, bank_datum: z.datum })),
-        loeschen: [...weg],
-      });
-      const teile = [`${r.angelegt} ${r.angelegt === 1 ? "Buchung" : "Buchungen"} übernommen`];
-      if (r.verschoben) teile.push(`davon ${r.verschoben} zum 1. des Folgemonats`);
-      if (r.zugeordnet) teile.push(`${r.zugeordnet} vorhandene zugeordnet`);
-      if (r.geloescht) teile.push(`${r.geloescht} gelöscht`);
-      if (r.doppelt) teile.push(`${r.doppelt} waren schon da`);
-      auswahlNeuLaden();
-      onFertig(teile.join(", ") + ".");
-    } catch (e) {
-      setFehler((e as Error).message);
-      setLaeuft(false);
-    }
-  }
+  const uebernehmen = () => ausfuehren(async () => {
+    const r = await hh.importieren(alsAuftrag(zeilen, konto, [...weg]));
+    const teile = [`${r.angelegt} ${r.angelegt === 1 ? "Buchung" : "Buchungen"} übernommen`];
+    if (r.verschoben) teile.push(`davon ${r.verschoben} zum 1. des Folgemonats`);
+    if (r.zugeordnet) teile.push(`${r.zugeordnet} vorhandene zugeordnet`);
+    if (r.einnahmen) teile.push(`${r.einnahmen} als wiederkehrende Einnahme vermerkt`);
+    if (r.geloescht) teile.push(`${r.geloescht} gelöscht`);
+    if (r.doppelt) teile.push(`${r.doppelt} waren schon da`);
+    auswahlNeuLaden();
+    onFertig(teile.join(", ") + ".");
+  });
 
   return (
     <div className="panel hh-import">
@@ -211,17 +217,22 @@ export function Import({ onFertig, onSchliessen }: {
         </p>
       </div>
 
-      {laeuft && !vorschau && <p className="empty">Lese die Datei …</p>}
+      {laedt && !vorschau && <p className="empty">Lese die Datei …</p>}
       {fehler && <div className="form-error" role="alert"><Icon name="warnung" /> {fehler}</div>}
 
       {vorschau && (
         <>
           <p className="hh-import-info">
             {datumLabel(von)} bis {datumLabel(bis)}: {zeilen.length} Umsätze — {zahl.neu} neu
-            {zahl.erfasst > 0 && <>, {zahl.erfasst} schon von Hand erfasst</>}
+            {zahl.erfasst > 0 && <>, {zahl.erfasst} schon erfasst</>}
+            {zahl.vielleicht > 0 && <>, {zahl.vielleicht} vielleicht schon erfasst</>}
             {zahl.importiert > 0 && <>, {zahl.importiert} schon importiert</>}
             {vorschau.nichtGebucht > 0 && <>, {vorschau.nichtGebucht} vorgemerkt oder storniert (nicht gezählt)</>}
             {vorschau.uebersprungen > 0 && <>, {vorschau.uebersprungen} Zeilen ohne Datum oder Betrag übersprungen</>}.
+            {vorschau.fremdwaehrung.anzahl > 0 && (
+              <> {vorschau.fremdwaehrung.anzahl} {vorschau.fremdwaehrung.anzahl === 1 ? "Umsatz" : "Umsätze"} in {vorschau.fremdwaehrung.waehrungen.join(", ")} {vorschau.fremdwaehrung.anzahl === 1 ? "fehlt" : "fehlen"} hier,
+              denn das Haushaltsbuch rechnet in Euro. Bei Bedarf mit dem Eurobetrag von Hand eintragen.</>
+            )}
             <span className="hh-import-spalten">
               Datei: {datumLabel(vorschau.datei.von)} bis {datumLabel(vorschau.datei.bis)}, {vorschau.datei.zeilen} Umsätze.
               Gelesen aus „{vorschau.spalten.datum}“, „{vorschau.spalten.betrag}“
@@ -239,26 +250,27 @@ export function Import({ onFertig, onSchliessen }: {
                   <tr><th></th><th>Bank</th><th>Im Buch am</th><th>Betrag</th><th>Empfänger</th><th>Kategorie</th><th>Stand</th></tr>
                 </thead>
                 <tbody>
-                  {zeilen.map((z) => {
-                    const offen = z.status !== "importiert";
-                    const schiebbar = z.status === "neu" && Number(z.datum.slice(8)) >= FRUEH_AB_TAG;
+                  {zeilen.slice(0, sichtbar).map((z) => {
+                    const offen = z.an || z.status !== "importiert";
+                    const wirdGebucht = z.an || z.status === "neu";
+                    const schiebbar = wirdGebucht && Number(z.datum.slice(8)) >= FRUEH_AB_TAG;
                     return (
                       <tr key={z.ref} className={z.an ? "" : "hh-import-aus"}>
                         <td>
                           <input
-                            type="checkbox" checked={z.an} disabled={!offen}
+                            type="checkbox" checked={z.an}
                             aria-label="übernehmen" onChange={(e) => setze(z.ref, { an: e.target.checked })}
                           />
                         </td>
                         <td>{datumLabel(z.datum)}</td>
                         <td>
-                          {z.status === "erfasst" && z.treffer ? datumLabel(z.treffer.datum)
-                            : schiebbar ? (
+                          {schiebbar ? (
                               <label className="hh-import-folge" title={z.grund ?? "Zum 1. des Folgemonats buchen"}>
                                 <input type="checkbox" checked={z.folge} onChange={(e) => setze(z.ref, { folge: e.target.checked })} />
                                 {z.folge ? datumLabel(ersterDanach(z.datum)) : "zum 1."}
                               </label>
-                            ) : z.status === "neu" ? datumLabel(z.datum) : "—"}
+                            ) : wirdGebucht ? datumLabel(z.datum)
+                            : z.treffer ? datumLabel(z.treffer.datum) : "—"}
                         </td>
                         <td className={`buch-betrag ${z.art}`}>{z.art === "eingang" ? "+" : "−"} {euro(z.betrag)}</td>
                         <td>
@@ -276,11 +288,12 @@ export function Import({ onFertig, onSchliessen }: {
                           />
                         </td>
                         <td className="cell-note">
-                          {z.status === "neu" && (z.folge && z.grund ? <>neu · {z.grund}</> : "neu")}
-                          {z.status === "importiert" && "schon importiert"}
-                          {z.status === "erfasst" && z.treffer && (
-                            <>schon erfasst{z.treffer.empfaenger ? ` als ${z.treffer.empfaenger}` : ""}
-                              {z.treffer.datum.slice(0, 7) !== z.datum.slice(0, 7) && " (Monatswechsel)"}</>
+                          <Stand z={z} konto={konto} />
+                          {z.einnahme && (z.an || z.treffer?.sicher) && (
+                            <label className="hh-import-folge" title="Dann bucht die wiederkehrende Einnahme diesen Monat nicht noch einmal.">
+                              <input type="checkbox" checked={z.alsEinnahme} onChange={(e) => setze(z.ref, { alsEinnahme: e.target.checked })} />
+                              gilt als „{z.einnahme.name}“ für {periodeLabel(z.einnahme.periode)}
+                            </label>
                           )}
                         </td>
                       </tr>
@@ -290,10 +303,17 @@ export function Import({ onFertig, onSchliessen }: {
               </table>
             </div>
           )}
+          {zeilen.length > sichtbar && (
+            <p className="hh-import-info">
+              Zu sehen sind die ersten {sichtbar} Zeilen. Übernommen wird alles Angehakte, auch weiter unten.{" "}
+              <button type="button" className="btn ghost small" onClick={() => setSichtbar(sichtbar + ZEILEN_JE_SEITE)}>weitere anzeigen</button>
+            </p>
+          )}
 
           {!konto && (
             <p className="modal-hinweis">
-              Wähle oben das Konto, dann zeige ich auch, was im Haushaltsbuch steht, aber nicht auf dem Auszug.
+              Wähle oben das Konto. Dann erkenne ich wiederkehrende Einnahmen sicherer und zeige auch, was im
+              Haushaltsbuch steht, aber nicht auf dem Auszug.
             </p>
           )}
           {konto && vorschau.nurImBuch.length > 0 && (
@@ -342,7 +362,7 @@ export function Import({ onFertig, onSchliessen }: {
             <button className="btn ghost" onClick={onSchliessen}>Abbrechen</button>
             <button
               className="btn" onClick={uebernehmen}
-              disabled={laeuft || (zahl.an === 0 && zahl.erfasst === 0 && weg.size === 0)}
+              disabled={laedt || speichert || veraltet || (zahl.an === 0 && zahl.zuordnen === 0 && weg.size === 0)}
             >
               <Icon name="haken" /> {zahl.an} übernehmen{weg.size > 0 && ` · ${weg.size} löschen`}
             </button>

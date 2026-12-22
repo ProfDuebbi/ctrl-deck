@@ -1,5 +1,7 @@
 import { machRouter } from "../route.js";
 import { db, type Wert } from "../db.js";
+import { datumOderNull } from "../eingabe.js";
+import { einesVon, mussTreffen, textOderNull, textPflicht, uhrzeitOderNull } from "./angaben.js";
 import {
   fruehestes, jeMonat, tageZaehlen,
   type Diagramm, type ProfilBeitrag, type ServerModule, type Termin, type Treffer,
@@ -22,28 +24,61 @@ async function einrichten(): Promise<void> {
       created_at    TEXT NOT NULL,
       sort          INTEGER NOT NULL DEFAULT 0
     );
+
+    -- Jeder Haken an einer wiederkehrenden Aufgabe. Die Aufgabe selbst wandert
+    -- nur zum naechsten Termin und behaelt keine Spur davon.
+    CREATE TABLE IF NOT EXISTS task_erledigungen (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id     INTEGER NOT NULL,
+      erledigt_at TEXT NOT NULL
+    );
   `);
+
+  // Nachtraeglich: der gemeinte Tag im Monat. Ohne ihn blieb eine Aufgabe zum
+  // 31. nach dem Februar fuer immer am 28. haengen. NULL heisst: der Tag, an
+  // dem sie gerade steht — so gilt es fuer alles, was es schon gab.
+  const spalten = await db.alle<{ name: string }>("PRAGMA table_info(tasks)");
+  if (!spalten.some((s) => s.name === "soll_tag")) {
+    await db.exec("ALTER TABLE tasks ADD COLUMN soll_tag INTEGER");
+  }
 }
 
 const now = () => new Date().toISOString();
 const pad = (n: number) => String(n).padStart(2, "0");
 const iso = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
+const PRIORITAETEN = ["hoch", "normal", "niedrig"] as const;
+const WIEDERHOLUNGEN = ["einmalig", "taeglich", "woechentlich", "monatlich"] as const;
+
+const tagVon = (datum: string) => Number(datum.slice(8, 10));
+
 /** Nächster Fälligkeitstermin einer wiederkehrenden Aufgabe (ab dem aktuellen Datum). */
-function nextDue(datum: string, wdh: string): string {
+function nextDue(datum: string, wdh: string, sollTag: number): string {
   const [y, m, d] = datum.split("-").map(Number);
   const base = new Date(y, m - 1, d);
   if (wdh === "taeglich") base.setDate(base.getDate() + 1);
   else if (wdh === "woechentlich") base.setDate(base.getDate() + 7);
   else if (wdh === "monatlich") {
-    const day = base.getDate();
     base.setDate(1);
     base.setMonth(base.getMonth() + 1);
     // auf letzten gültigen Tag des Zielmonats begrenzen (z.B. 31. → 28./30.)
     const lastDay = new Date(base.getFullYear(), base.getMonth() + 1, 0).getDate();
-    base.setDate(Math.min(day, lastDay));
+    base.setDate(Math.min(sollTag, lastDay));
   }
   return iso(base);
+}
+
+/**
+ * Der Termin nach dem Abhaken: der naechste, der nicht schon vorbei ist.
+ *
+ * Eine taegliche Aufgabe, die zehn Tage liegen blieb, brauchte sonst zehn
+ * Haken, um wieder im Heute anzukommen.
+ */
+function naechsterTermin(datum: string, wdh: string, sollTag: number | null, heute: string): string {
+  const soll = sollTag ?? tagVon(datum);
+  let naechster = nextDue(datum, wdh, soll);
+  while (naechster < heute) naechster = nextDue(naechster, wdh, soll);
+  return naechster;
 }
 
 // --- Router ---------------------------------------------------------------
@@ -77,69 +112,98 @@ router.get("/due", async (_req, res) => {
   res.json(rows);
 });
 
+/** Die Felder einer Aufgabe, geprueft. */
+function liesAufgabe(b: any) {
+  return {
+    titel: textPflicht(b?.titel, "Titel"),
+    notiz: textOderNull(b?.notiz, "Notiz"),
+    prioritaet: einesVon(b?.prioritaet, PRIORITAETEN, "normal", "Priorität"),
+    datum: datumOderNull(b?.faellig_datum, "Fällig am"),
+    zeit: uhrzeitOderNull(b?.faellig_zeit),
+    wiederholung: einesVon(b?.wiederholung, WIEDERHOLUNGEN, "einmalig", "Wiederholung"),
+  };
+}
+
 router.post("/tasks", async (req, res) => {
-  const b = req.body ?? {};
-  if (!b.titel?.trim()) return res.status(400).json({ error: "titel fehlt" });
+  const a = liesAufgabe(req.body);
   const info = await db.schreibe(
-    `INSERT INTO tasks (titel, notiz, prioritaet, faellig_datum, faellig_zeit, wiederholung, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    b.titel.trim(),
-    b.notiz?.trim() || null,
-    b.prioritaet || "normal",
-    b.faellig_datum || null,
-    b.faellig_zeit || null,
-    b.wiederholung || "einmalig",
-    now()
+    `INSERT INTO tasks (titel, notiz, prioritaet, faellig_datum, faellig_zeit, wiederholung, soll_tag, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    a.titel, a.notiz, a.prioritaet, a.datum, a.zeit, a.wiederholung,
+    a.wiederholung === "monatlich" && a.datum ? tagVon(a.datum) : null, now()
   );
   res.json({ id: info.id });
 });
 
 router.put("/tasks/:id", async (req, res) => {
-  const b = req.body ?? {};
-  await db.schreibe(
-    `UPDATE tasks SET titel=?, notiz=?, prioritaet=?, faellig_datum=?, faellig_zeit=?, wiederholung=? WHERE id=?`,
-    (b.titel || "").trim() || "Ohne Titel",
-    b.notiz?.trim() || null,
-    b.prioritaet || "normal",
-    b.faellig_datum || null,
-    b.faellig_zeit || null,
-    b.wiederholung || "einmalig",
-    req.params.id
-  );
+  const a = liesAufgabe(req.body);
+  await db.transaktion(async () => {
+    const alt = await db.eine<{ faellig_datum: string | null; wiederholung: string; soll_tag: number | null }>(
+      "SELECT faellig_datum, wiederholung, soll_tag FROM tasks WHERE id=?", req.params.id
+    );
+    mussTreffen(alt ? 1 : 0, "Diese Aufgabe gibt es nicht mehr.");
+    // Der gemeinte Tag wechselt nur, wenn jemand den Termin aendert. Wer im
+    // Februar die Notiz ergaenzt, macht aus dem 31. nicht den 28.
+    let sollTag: number | null = null;
+    if (a.wiederholung === "monatlich" && a.datum) {
+      const unveraendert = alt!.wiederholung === "monatlich" && alt!.faellig_datum === a.datum;
+      sollTag = unveraendert ? alt!.soll_tag : tagVon(a.datum);
+    }
+    await db.schreibe(
+      `UPDATE tasks SET titel=?, notiz=?, prioritaet=?, faellig_datum=?, faellig_zeit=?, wiederholung=?, soll_tag=? WHERE id=?`,
+      a.titel, a.notiz, a.prioritaet, a.datum, a.zeit, a.wiederholung, sollTag, req.params.id
+    );
+  });
   res.json({ ok: true });
 });
 
-// Abhaken: einmalige Aufgabe -> erledigt; wiederkehrende -> nächster Termin.
+/**
+ * Abhaken: einmalige Aufgabe -> erledigt; wiederkehrende -> nächster Termin.
+ *
+ * Die Oberflaeche schickt mit, welchen Termin sie gerade zeigt. Steht die
+ * Aufgabe inzwischen woanders (Doppelklick, zweites Fenster), geschieht
+ * nichts — sonst spraenge sie zwei Runden weiter und ein Termin fiele aus.
+ */
 router.post("/tasks/:id/done", async (req, res) => {
-  // Lesen und Schreiben in einer Klammer: Zwei schnelle Klicks auf dieselbe
-  // wiederkehrende Aufgabe wuerden sonst denselben Termin lesen und beide
-  // einmal weiterspringen — die Aufgabe waere danach eine Runde zu weit.
+  const b = req.body ?? {};
+  // Lesen und Schreiben in einer Klammer, sonst laesen zwei schnelle Klicks
+  // beide noch den alten Termin.
   const ergebnis = await db.transaktion(async () => {
-    const t = await db.eine<{ wiederholung: string; faellig_datum: string | null }>(
-      "SELECT * FROM tasks WHERE id=?", req.params.id
-    );
+    const t = await db.eine<{
+      erledigt: number; wiederholung: string; faellig_datum: string | null; soll_tag: number | null;
+    }>("SELECT * FROM tasks WHERE id=?", req.params.id);
     if (!t) return null;
+    const ueberholt = "faellig_datum" in b && (b.faellig_datum || null) !== t.faellig_datum;
+    if (t.erledigt || ueberholt) return { recurred: false, unveraendert: true };
     if (t.wiederholung !== "einmalig" && t.faellig_datum) {
-      const next = nextDue(t.faellig_datum, t.wiederholung);
+      const soll = t.wiederholung === "monatlich" ? t.soll_tag ?? tagVon(t.faellig_datum) : null;
+      const next = naechsterTermin(t.faellig_datum, t.wiederholung, soll, iso(new Date()));
       await db.schreibe(
-        "UPDATE tasks SET faellig_datum=?, erledigt=0, erledigt_at=NULL WHERE id=?", next, req.params.id
+        "UPDATE tasks SET faellig_datum=?, soll_tag=?, erledigt=0, erledigt_at=NULL WHERE id=?",
+        next, soll, req.params.id
       );
+      await db.schreibe("INSERT INTO task_erledigungen (task_id, erledigt_at) VALUES (?, ?)", req.params.id, now());
       return { recurred: true, next };
     }
     await db.schreibe("UPDATE tasks SET erledigt=1, erledigt_at=? WHERE id=?", now(), req.params.id);
     return { recurred: false };
   });
-  if (!ergebnis) return res.status(404).json({ error: "nicht gefunden" });
+  if (!ergebnis) return res.status(404).json({ error: "Diese Aufgabe gibt es nicht mehr." });
   res.json(ergebnis);
 });
 
 router.post("/tasks/:id/reopen", async (req, res) => {
-  await db.schreibe("UPDATE tasks SET erledigt=0, erledigt_at=NULL WHERE id=?", req.params.id);
+  const { zeilen } = await db.schreibe("UPDATE tasks SET erledigt=0, erledigt_at=NULL WHERE id=?", req.params.id);
+  mussTreffen(zeilen, "Diese Aufgabe gibt es nicht mehr.");
   res.json({ ok: true });
 });
 
 router.delete("/tasks/:id", async (req, res) => {
-  await db.schreibe("DELETE FROM tasks WHERE id=?", req.params.id);
+  await db.transaktion(async () => {
+    await db.schreibe("DELETE FROM task_erledigungen WHERE task_id=?", req.params.id);
+    const { zeilen } = await db.schreibe("DELETE FROM tasks WHERE id=?", req.params.id);
+    mussTreffen(zeilen, "Diese Aufgabe gibt es nicht mehr.");
+  });
   res.json({ ok: true });
 });
 
@@ -199,6 +263,19 @@ async function suche(begriff: string, grenze: number): Promise<Treffer[]> {
 }
 
 /**
+ * Alle Haken: einmalige Aufgaben und jede Runde der wiederkehrenden.
+ *
+ * Als Unterabfrage statt als Tabelle, damit `tageZaehlen` und `jeMonat` sie
+ * nehmen wie jede andere Tabelle. Ohne die zweite Haelfte zaehlte eine Aufgabe,
+ * die man jeden Tag abhakt, im Rueckblick kein einziges Mal.
+ */
+const ERLEDIGUNGEN = `(
+  SELECT id, titel, prioritaet, erledigt_at FROM tasks WHERE erledigt = 1 AND erledigt_at IS NOT NULL
+  UNION ALL
+  SELECT t.id, t.titel, t.prioritaet, e.erledigt_at FROM task_erledigungen e JOIN tasks t ON t.id = e.task_id
+)`;
+
+/**
  * Meldung ans Profil: was offen ist, und was man weggearbeitet hat.
  *
  * `erledigt_at` steht als UTC-Zeitstempel in der Tabelle (`toISOString()`).
@@ -216,14 +293,13 @@ async function profil(von: string, bis: string): Promise<ProfilBeitrag> {
     heute
   );
   const erledigt = await zahl(
-    "SELECT COUNT(*) AS n FROM tasks WHERE erledigt = 1 AND date(erledigt_at, 'localtime') BETWEEN ? AND ?",
+    `SELECT COUNT(*) AS n FROM ${ERLEDIGUNGEN} WHERE date(erledigt_at, 'localtime') BETWEEN ? AND ?`,
     von,
     bis
   );
 
   const letzte = await db.alle<{ id: number; titel: string; prioritaet: string; tag: string }>(
-    `SELECT id, titel, prioritaet, date(erledigt_at, 'localtime') AS tag FROM tasks
-      WHERE erledigt = 1 AND erledigt_at IS NOT NULL
+    `SELECT id, titel, prioritaet, date(erledigt_at, 'localtime') AS tag FROM ${ERLEDIGUNGEN}
       ORDER BY erledigt_at DESC LIMIT 6`
   );
 
@@ -233,9 +309,10 @@ async function profil(von: string, bis: string): Promise<ProfilBeitrag> {
       { id: "aufgaben:ueberfaellig", wert: String(ueberfaellig), label: "überfällig", ton: ueberfaellig > 0 ? "achtung" : "gut" },
       { id: "aufgaben:erledigt", wert: String(erledigt), label: "erledigt", hinweis: "im Rückblick" },
     ],
-    tage: await tageZaehlen("tasks", "date(erledigt_at, 'localtime')", von, bis, "erledigt = 1"),
-    ereignisse: letzte.map((r) => ({
-      id: `aufgaben:erledigt:${r.id}`,
+    tage: await tageZaehlen(ERLEDIGUNGEN, "date(erledigt_at, 'localtime')", von, bis),
+    ereignisse: letzte.map((r, i) => ({
+      // Dieselbe Aufgabe kann hier mehrfach stehen, deshalb die Nummer dahinter.
+      id: `aufgaben:erledigt:${r.id}:${i}`,
       datum: r.tag,
       titel: r.titel,
       detail: r.prioritaet === "hoch" ? "hohe Priorität" : null,
@@ -255,7 +332,7 @@ async function profil(von: string, bis: string): Promise<ProfilBeitrag> {
  */
 async function diagramme(von: string, bis: string): Promise<Diagramm[]> {
   const punkte = await jeMonat(
-    "tasks", "date(erledigt_at, 'localtime')", "COUNT(*)", von, bis, "erledigt = 1"
+    ERLEDIGUNGEN, "date(erledigt_at, 'localtime')", "COUNT(*)", von, bis
   );
   const summe = punkte.reduce((s, p) => s + p.y, 0);
   if (summe === 0) return [];

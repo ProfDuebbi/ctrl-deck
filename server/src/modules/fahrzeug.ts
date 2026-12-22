@@ -1,5 +1,7 @@
 import { machRouter } from "../route.js";
 import { db } from "../db.js";
+import { datumOderNull, datumPflicht, heuteLokal } from "../eingabe.js";
+import { einesVon, mussTreffen, textOderNull, textPflicht, zahlOderNull } from "./angaben.js";
 import {
   fruehestes, jeMonat, tageZaehlen,
   type Diagramm, type ProfilBeitrag, type ProfilZahl,
@@ -54,20 +56,15 @@ async function einrichten(): Promise<void> {
 }
 
 const now = () => new Date().toISOString();
-const ISO = /^\d{4}-\d{2}-\d{2}$/;
 
-/** Heute lokal — `toISOString()` waere UTC und liefert nachts den Vortag. */
-function heuteLokal(): string {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-}
-
-function tageBis(datum: string): number {
-  const [j1, m1, t1] = heuteLokal().split("-").map(Number);
-  const [j2, m2, t2] = datum.split("-").map(Number);
+/** Tage zwischen zwei Daten, unabhaengig von Sommer- und Winterzeit. */
+function tageZwischen(von: string, bis: string): number {
+  const [j1, m1, t1] = von.split("-").map(Number);
+  const [j2, m2, t2] = bis.split("-").map(Number);
   return Math.round((Date.UTC(j2, m2 - 1, t2) - Date.UTC(j1, m1 - 1, t1)) / 86_400_000);
 }
+
+const tageBis = (datum: string) => tageZwischen(heuteLokal(), datum);
 
 /**
  * Bewusst `type` und nicht `interface`: node:sqlite liefert
@@ -108,24 +105,96 @@ function fristenVon(f: FahrzeugRow) {
     .sort((a, b) => a.tage - b.tage);
 }
 
-function saeubern(b: any): Omit<FahrzeugRow, "id" | "created_at"> | { error: string } {
-  const name = String(b?.name ?? "").trim();
-  if (!name) return { error: "Bitte einen Namen angeben." };
-  for (const { feld, label } of FRISTEN) {
-    const v = b?.[feld];
-    if (v && !ISO.test(String(v))) return { error: `Ungültiges Datum bei ${label}.` };
+const FAHRZEUG_ARTEN = ["auto", "motorrad", "roller", "fahrrad", "anderes"] as const;
+const EINTRAG_ARTEN = ["tanken", "wartung", "reparatur", "sonstiges"] as const;
+
+/** Die Felder eines Fahrzeugs, geprueft. */
+const liesFahrzeug = (b: any) => [
+  textPflicht(b?.name, "Name"),
+  textOderNull(b?.kennzeichen, "Kennzeichen"),
+  einesVon(b?.art, FAHRZEUG_ARTEN, "auto", "Art"),
+  ...FRISTEN.map(({ feld, label }) => datumOderNull(b?.[feld], label)),
+  textOderNull(b?.notiz, "Notiz"),
+  b?.aktiv === 0 || b?.aktiv === false ? 0 : 1,
+];
+
+/** Die Felder eines Tank- oder Werkstatteintrags, geprueft. */
+const liesEintrag = (b: any) => [
+  datumPflicht(b?.datum),
+  einesVon(b?.art, EINTRAG_ARTEN, "tanken", "Art"),
+  zahlOderNull(b?.km, "Kilometerstand", { von: 0, bis: 9_999_999, ganz: true }),
+  zahlOderNull(b?.liter, "Liter", { von: 0.01, bis: 100_000 }),
+  zahlOderNull(b?.betrag, "Betrag", { von: 0 }),
+  textOderNull(b?.notiz, "Notiz"),
+];
+
+// --- Kilometer und Verbrauch ------------------------------------------------
+//
+// Dieselbe Rechnung steht in `web/src/modules/fahrzeug/api.ts`. Ein Test
+// vergleicht beide — Profil und Fahrtenbuch duerfen sich nicht widersprechen.
+
+type KmEintrag = {
+  id: number; datum: string; art: string; km: number | null; liter: number | null;
+};
+
+/** Mehr faehrt niemand an einem Tag; was darueber liegt, ist vertippt. */
+const MAX_KM_JE_TAG = 2000;
+
+const nachDatum = (a: KmEintrag, b: KmEintrag) => a.datum.localeCompare(b.datum) || a.id - b.id;
+
+/**
+ * Die laengste Folge von Kilometerstaenden, die zueinander passen.
+ *
+ * Ein einziger Stand mit einer Null zu viel (510000 statt 51000) machte aus
+ * tausend gefahrenen Kilometern eine halbe Million. Ein Tacho laeuft nur
+ * vorwaerts und nur so schnell, wie man fahren kann — wer aus der Reihe tanzt,
+ * bleibt aussen vor.
+ */
+function schluessigeStaende(eintraege: KmEintrag[]): KmEintrag[] {
+  const alle = eintraege.filter((e) => e.km !== null).sort(nachDatum);
+  const laenge = alle.map(() => 1);
+  const vorgaenger = alle.map(() => -1);
+  let ende = -1;
+  for (let i = 0; i < alle.length; i++) {
+    for (let j = 0; j < i; j++) {
+      const strecke = alle[i].km! - alle[j].km!;
+      const tage = Math.max(1, tageZwischen(alle[j].datum, alle[i].datum));
+      if (strecke < 0 || strecke > MAX_KM_JE_TAG * tage) continue;
+      if (laenge[j] + 1 >= laenge[i]) { laenge[i] = laenge[j] + 1; vorgaenger[i] = j; }
+    }
+    if (ende < 0 || laenge[i] >= laenge[ende]) ende = i;
   }
-  return {
-    name,
-    kennzeichen: String(b?.kennzeichen ?? "").trim() || null,
-    art: ["auto", "motorrad", "roller", "fahrrad", "anderes"].includes(b?.art) ? b.art : "auto",
-    hu_bis: b?.hu_bis || null,
-    versicherung_bis: b?.versicherung_bis || null,
-    steuer_bis: b?.steuer_bis || null,
-    inspektion_bis: b?.inspektion_bis || null,
-    notiz: String(b?.notiz ?? "").trim() || null,
-    aktiv: b?.aktiv === 0 || b?.aktiv === false ? 0 : 1,
-  };
+  const folge: KmEintrag[] = [];
+  for (let i = ende; i >= 0; i = vorgaenger[i]) folge.unshift(alle[i]);
+  return folge;
+}
+
+/**
+ * Getankte Liter und die Strecke, die sie getragen haben.
+ *
+ * Voll-zu-Voll: Die Liter einer Tankung gehoeren zur Strecke DAVOR. Fehlt bei
+ * einer Tankung der Kilometerstand, zaehlen ihre Liter zur naechsten mit Stand;
+ * frueher fielen sie weg, und das Auto schien halb so viel zu brauchen. Sind
+ * die Liter unbekannt, zaehlt der ganze Abschnitt nicht.
+ */
+function verbrauch(eintraege: KmEintrag[]): { liter: number; strecke: number } {
+  const verlaesslich = new Set(schluessigeStaende(eintraege).map((e) => e.id));
+  let [liter, strecke, offen] = [0, 0, 0];
+  let letzterStand: number | null = null;
+  let luecke = false;
+  for (const e of eintraege.filter((x) => x.art === "tanken").sort(nachDatum)) {
+    if (e.liter) offen += e.liter;
+    else luecke = true;
+    if (!verlaesslich.has(e.id)) continue;
+    if (letzterStand !== null && !luecke) {
+      liter += offen;
+      strecke += e.km! - letzterStand;
+    }
+    letzterStand = e.km!;
+    offen = 0;
+    luecke = false;
+  }
+  return { liter, strecke };
 }
 
 // --- Router ---------------------------------------------------------------
@@ -138,31 +207,29 @@ router.get("/", async (_req, res) => {
 });
 
 router.post("/", async (req, res) => {
-  const d = saeubern(req.body);
-  if ("error" in d) return res.status(400).json(d);
   const info = await db.schreibe(
     `INSERT INTO fahrzeuge (name, kennzeichen, art, hu_bis, versicherung_bis, steuer_bis, inspektion_bis, notiz, aktiv, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    d.name, d.kennzeichen, d.art, d.hu_bis, d.versicherung_bis, d.steuer_bis, d.inspektion_bis, d.notiz, d.aktiv, now()
+    ...liesFahrzeug(req.body), now()
   );
   res.json({ id: info.id });
 });
 
 router.put("/:id", async (req, res) => {
-  const d = saeubern(req.body);
-  if ("error" in d) return res.status(400).json(d);
-  await db.schreibe(
+  const { zeilen } = await db.schreibe(
     `UPDATE fahrzeuge SET name=?, kennzeichen=?, art=?, hu_bis=?, versicherung_bis=?, steuer_bis=?, inspektion_bis=?, notiz=?, aktiv=?
       WHERE id=?`,
-    d.name, d.kennzeichen, d.art, d.hu_bis, d.versicherung_bis, d.steuer_bis, d.inspektion_bis, d.notiz, d.aktiv, req.params.id
+    ...liesFahrzeug(req.body), req.params.id
   );
+  mussTreffen(zeilen, "Dieses Fahrzeug gibt es nicht mehr.");
   res.json({ ok: true });
 });
 
 router.delete("/:id", async (req, res) => {
   // Die Eintraege haengen per FOREIGN KEY dran und gehen mit (PRAGMA
   // foreign_keys steht im SQLite-Treiber auf ON).
-  await db.schreibe("DELETE FROM fahrzeuge WHERE id=?", req.params.id);
+  const { zeilen } = await db.schreibe("DELETE FROM fahrzeuge WHERE id=?", req.params.id);
+  mussTreffen(zeilen, "Dieses Fahrzeug gibt es nicht mehr.");
   res.json({ ok: true });
 });
 
@@ -175,30 +242,28 @@ router.get("/:id/eintraege", async (req, res) => {
 });
 
 router.post("/:id/eintraege", async (req, res) => {
-  const b = req.body ?? {};
-  const datum = String(b.datum ?? "").trim();
-  if (!ISO.test(datum)) return res.status(400).json({ error: "Bitte ein Datum angeben." });
-  const zahl = (v: unknown) => {
-    const n = Number(v);
-    return Number.isFinite(n) && n > 0 ? n : null;
-  };
+  const felder = liesEintrag(req.body);
+  const da = await db.eine("SELECT id FROM fahrzeuge WHERE id=?", req.params.id);
+  mussTreffen(da ? 1 : 0, "Dieses Fahrzeug gibt es nicht mehr.");
   const info = await db.schreibe(
-    `INSERT INTO fahrzeug_eintraege (fahrzeug_id, datum, art, km, liter, betrag, notiz, created_at)
+    `INSERT INTO fahrzeug_eintraege (datum, art, km, liter, betrag, notiz, fahrzeug_id, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    req.params.id,
-    datum,
-    ["tanken", "wartung", "reparatur", "sonstiges"].includes(b.art) ? b.art : "tanken",
-    zahl(b.km),
-    zahl(b.liter),
-    zahl(b.betrag),
-    String(b.notiz ?? "").trim() || null,
-    now()
+    ...felder, req.params.id, now()
   );
   res.json({ id: info.id });
 });
 
+router.put("/eintraege/:id", async (req, res) => {
+  const { zeilen } = await db.schreibe(
+    "UPDATE fahrzeug_eintraege SET datum=?, art=?, km=?, liter=?, betrag=?, notiz=? WHERE id=?",
+    ...liesEintrag(req.body), req.params.id
+  );
+  mussTreffen(zeilen);
+  res.json({ ok: true });
+});
+
 router.delete("/eintraege/:id", async (req, res) => {
-  await db.schreibe("DELETE FROM fahrzeug_eintraege WHERE id=?", req.params.id);
+  mussTreffen((await db.schreibe("DELETE FROM fahrzeug_eintraege WHERE id=?", req.params.id)).zeilen);
   res.json({ ok: true });
 });
 
@@ -207,9 +272,13 @@ router.get("/uebersicht", async (_req, res) => {
   const rows = await db.alle<FahrzeugRow>("SELECT * FROM fahrzeuge WHERE aktiv=1");
   const alle = rows.flatMap((f) => fristenVon(f).map((fr) => ({ ...fr, fahrzeug: f.name })));
   alle.sort((a, b) => a.tage - b.tage);
+  // Heute vor einem Jahr aus der Ortszeit; `date('now')` in SQLite ist UTC.
+  const heute = heuteLokal();
+  const vorEinemJahr = `${Number(heute.slice(0, 4)) - 1}${heute.slice(4)}`;
   const kosten = (await db.eine<{ summe: number }>(
     `SELECT COALESCE(SUM(betrag), 0) AS summe FROM fahrzeug_eintraege
-      WHERE betrag IS NOT NULL AND datum >= date('now', '-12 months')`
+      WHERE betrag IS NOT NULL AND datum >= ?`,
+    vorEinemJahr
   ))!;
   res.json({
     anzahl: rows.length,
@@ -219,13 +288,18 @@ router.get("/uebersicht", async (_req, res) => {
   });
 });
 
-/** Meldung an den gemeinsamen Terminfaden: die vier Fristen. */
-async function termine(von: string, bis: string): Promise<Termin[]> {
+/**
+ * Meldung an den gemeinsamen Terminfaden: die vier Fristen.
+ *
+ * Abgelaufene kommen IMMER mit. Frueher verschwand die Hauptuntersuchung am
+ * Tag nach dem Ablauf aus dem Faden, genau dann, wenn sie teuer wird.
+ */
+async function termine(_von: string, bis: string): Promise<Termin[]> {
   const rows = await db.alle<FahrzeugRow>("SELECT * FROM fahrzeuge WHERE aktiv=1");
   const out: Termin[] = [];
   for (const f of rows) {
     for (const fr of fristenVon(f)) {
-      if (fr.datum < von || fr.datum > bis) continue;
+      if (fr.datum > bis) continue;
       out.push({
         id: `fahrzeug:${fr.feld}:${f.id}`,
         datum: fr.datum,
@@ -271,22 +345,18 @@ async function profil(von: string, bis: string): Promise<ProfilBeitrag> {
 
   let km = 0;
   let liter = 0;
-  let literStrecke = 0; // nur Strecke zwischen zwei Tankvorgaengen
+  let literStrecke = 0; // nur die Strecke, deren Sprit bekannt ist
   for (const f of fahrzeuge) {
-    const rows = await db.alle<{ datum: string; art: string; km: number; liter: number | null }>(
-      `SELECT datum, art, km, liter FROM fahrzeug_eintraege
-        WHERE fahrzeug_id = ? AND km IS NOT NULL AND datum BETWEEN ? AND ?
-        ORDER BY km`,
+    const rows = await db.alle<KmEintrag>(
+      `SELECT id, datum, art, km, liter FROM fahrzeug_eintraege
+        WHERE fahrzeug_id = ? AND datum BETWEEN ? AND ?`,
       f.id, von, bis
     );
-    if (rows.length >= 2) km += rows[rows.length - 1].km - rows[0].km;
-    // Verbrauch: Sprit ab dem ZWEITEN Tankvorgang, denn erst dann ist bekannt,
-    // welche Strecke er getragen hat. Die klassische Voll-zu-Voll-Rechnung.
-    const tanken = rows.filter((r) => r.art === "tanken" && r.liter);
-    if (tanken.length >= 2) {
-      literStrecke += tanken[tanken.length - 1].km - tanken[0].km;
-      for (let i = 1; i < tanken.length; i++) liter += tanken[i].liter ?? 0;
-    }
+    const staende = schluessigeStaende(rows);
+    if (staende.length >= 2) km += staende[staende.length - 1].km! - staende[0].km!;
+    const getankt = verbrauch(rows);
+    liter += getankt.liter;
+    literStrecke += getankt.strecke;
   }
 
   const kosten = (await db.eine<{ summe: number; n: number }>(

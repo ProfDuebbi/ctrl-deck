@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { api } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, NichtAngemeldet } from "./api";
+import { Sammler } from "./sammler";
+import { useVerbindung } from "./verbindung";
 
 /**
  * Selbst gewaehlte Reihenfolge der Module.
@@ -38,37 +40,67 @@ export function verschiebe(ids: string[], was: string, wohin: string): string[] 
   return neu;
 }
 
-export function useModuleOrder<T extends { id: string }>(alle: T[]) {
-  const [reihenfolge, setReihenfolge] = useState<string[]>([]);
-  const [versteckt, setVersteckt] = useState<string[]>([]);
+/** Blendet ein Modul ein, wenn es ausgeblendet ist, und umgekehrt. */
+export function umgeschaltet(versteckt: string[], id: string): string[] {
+  return versteckt.includes(id) ? versteckt.filter((x) => x !== id) : [...versteckt, id];
+}
+
+/**
+ * Eine Liste von Modul-Kennungen in den Einstellungen des Servers.
+ *
+ * Geaendert wird erst, wenn die gespeicherte Liste wirklich gelesen ist. Sonst
+ * laege nach einem verpatzten Abruf eine leere Liste zugrunde, und ein Klick
+ * auf „ausblenden" holte alle anderen ausgeblendeten Module zurueck.
+ */
+function useListe(pfad: string, feld: string) {
+  const [liste, setListe] = useState<string[]>([]);
+  const { rueckkehr } = useVerbindung();
+  const geladen = useRef(false);
+  const [sammler] = useState(() => new Sammler<{ ids: string[] }>(
+    { ids: [] },
+    async ({ ids }) => {
+      const neu = await api<Record<string, string[]>>(pfad, { method: "PUT", body: JSON.stringify({ [feld]: ids }) });
+      return { ids: neu[feld] };
+    },
+    (stand) => setListe(stand.ids),
+    0
+  ));
 
   useEffect(() => {
-    api<{ order: string[] }>("/module-order")
-      .then((r) => setReihenfolge(r.order))
-      .catch(() => setReihenfolge([]));
-    api<{ hidden: string[] }>("/module-hidden")
-      .then((r) => setVersteckt(r.hidden))
-      .catch(() => setVersteckt([]));
-  }, []);
+    if (geladen.current) return;
+    api<Record<string, string[]>>(pfad)
+      .then((r) => { geladen.current = true; sammler.vomServer({ ids: r[feld] }); })
+      .catch(() => { /* bis dahin gilt die Vorgabe; nach einem Ausfall folgt der naechste Versuch */ });
+  }, [pfad, feld, sammler, rueckkehr]);
 
   /** Sofort anzeigen, im Hintergrund sichern — das Ziehen soll nicht ruckeln. */
-  const speichern = useCallback((ids: string[]) => {
-    setReihenfolge(ids);
-    api("/module-order", { method: "PUT", body: JSON.stringify({ order: ids }) }).catch(() => {
-      /* Backend offline — die Anordnung gilt dann nur bis zum Neuladen */
-    });
+  const aendern = useCallback(async (neu: (bisher: string[]) => string[]) => {
+    if (!geladen.current)
+      throw new Error("Deine Anordnung ist noch nicht geladen. Bitte versuch es gleich noch einmal.");
+    await sammler.aendern({ ids: neu(sammler.stand.ids) });
+  }, [sammler]);
+
+  return { liste, aendern };
+}
+
+export function useModuleOrder<T extends { id: string }>(alle: T[]) {
+  const { liste: reihenfolge, aendern: ordnen } = useListe("/module-order", "order");
+  const { liste: versteckt, aendern: verstecken } = useListe("/module-hidden", "hidden");
+  const [fehler, setFehler] = useState<string | null>(null);
+
+  const versuchen = useCallback((arbeit: Promise<void>) => {
+    arbeit
+      .then(() => setFehler(null))
+      .catch((e) => { if (!(e instanceof NichtAngemeldet)) setFehler(`Nicht gespeichert: ${e.message}`); });
   }, []);
 
+  const speichern = useCallback((ids: string[]) => versuchen(ordnen(() => ids)), [versuchen, ordnen]);
+
   /** Ein Modul ein- oder ausblenden. Daten bleiben, nur die Anzeige aendert sich. */
-  const umschalten = useCallback((id: string) => {
-    setVersteckt((bisher) => {
-      const neu = bisher.includes(id) ? bisher.filter((x) => x !== id) : [...bisher, id];
-      api("/module-hidden", { method: "PUT", body: JSON.stringify({ hidden: neu }) }).catch(() => {
-        /* Backend offline — gilt dann nur bis zum Neuladen */
-      });
-      return neu;
-    });
-  }, []);
+  const umschalten = useCallback(
+    (id: string) => versuchen(verstecken((bisher) => umgeschaltet(bisher, id))),
+    [versuchen, verstecken]
+  );
 
   const alleSortiert = useMemo(() => sortiereModule(alle, reihenfolge), [alle, reihenfolge]);
   // `module` ist das, was Kachelwand und Seitenleiste zeigen. `alleSortiert`
@@ -87,5 +119,8 @@ export function useModuleOrder<T extends { id: string }>(alle: T[]) {
     speichern,
     zuruecksetzen: useCallback(() => speichern([]), [speichern]),
     angepasst: reihenfolge.length > 0,
+    /** Warum die letzte Aenderung nicht gespeichert ist. */
+    fehler,
+    fehlerGelesen: useCallback(() => setFehler(null), []),
   };
 }

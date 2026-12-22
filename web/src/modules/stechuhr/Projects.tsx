@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { su, fmtHM, PROJEKT_FARBEN, type Project } from "./api";
 import { useConfirm } from "../../core/ui";
+import { useAktion } from "../../core/aktion";
 import { Icon } from "../../core/Icon";
 
 /**
@@ -42,14 +43,13 @@ export function ProjektePanel({
   const offen = projects.filter((p) => !p.archiviert);
   const beendet = projects.filter((p) => p.archiviert);
 
-  const melde = (e: unknown) =>
-    setError(String(e).includes("409") ? "Ein Projekt mit diesem Namen gibt es schon." : "Das hat nicht geklappt.");
+  const { laeuft: speichert, ausfuehren } = useAktion(setError);
 
   async function anlegen(e: React.FormEvent) {
     e.preventDefault();
     const name = neu.trim();
     if (!name) return setError("Bitte einen Namen angeben.");
-    try {
+    await ausfuehren(async () => {
       await su.createProject(name, neuFarbe);
       setNeu("");
       setError(null);
@@ -57,25 +57,25 @@ export function ProjektePanel({
       const i = PROJEKT_FARBEN.indexOf(neuFarbe as (typeof PROJEKT_FARBEN)[number]);
       setNeuFarbe(PROJEKT_FARBEN[(i + 1) % PROJEKT_FARBEN.length]);
       await onChanged();
-    } catch (err) { melde(err); }
+    });
   }
 
   async function speichern(p: Project) {
     const name = editName.trim();
     if (!name) return setError("Der Name darf nicht leer sein.");
     if (name === p.name) { setEditId(null); return; }
-    try {
+    await ausfuehren(async () => {
       await su.updateProject(p.id, { name, farbe: p.farbe, archiviert: !!p.archiviert });
       setEditId(null);
       setError(null);
       await onChanged();
-    } catch (err) { melde(err); }
+    });
   }
 
-  async function farbe(p: Project, f: string) {
+  const farbe = (p: Project, f: string) => ausfuehren(async () => {
     await su.updateProject(p.id, { name: p.name, farbe: f, archiviert: !!p.archiviert });
     await onChanged();
-  }
+  });
 
   /**
    * Beenden. Laeuft die Uhr noch auf diesem Projekt, wird sie zuerst gebucht —
@@ -90,16 +90,18 @@ export function ProjektePanel({
         confirmLabel: "Ausstempeln und beenden",
       });
       if (!ok) return;
-      await onAusstempeln();
     }
-    await su.updateProject(p.id, { name: p.name, farbe: p.farbe, archiviert: true });
-    await onChanged();
+    await ausfuehren(async () => {
+      if (laeuft && laufendId === p.id) await onAusstempeln();
+      await su.updateProject(p.id, { name: p.name, farbe: p.farbe, archiviert: true });
+      await onChanged();
+    });
   }
 
-  async function wiederOeffnen(p: Project) {
+  const wiederOeffnen = (p: Project) => ausfuehren(async () => {
     await su.updateProject(p.id, { name: p.name, farbe: p.farbe, archiviert: false });
     await onChanged();
-  }
+  });
 
   async function loeschen(p: Project) {
     const ok = await confirm({
@@ -111,8 +113,10 @@ export function ProjektePanel({
       danger: true,
     });
     if (!ok) return;
-    await su.removeProject(p.id);
-    await onChanged();
+    await ausfuehren(async () => {
+      await su.removeProject(p.id);
+      await onChanged();
+    });
   }
 
   const istLaufend = (p: Project) => laeuft && laufendId === p.id;
@@ -166,7 +170,7 @@ export function ProjektePanel({
 
       <div className="proj-aktionen">
         {p.archiviert ? (
-          <button className="btn ghost small" onClick={() => wiederOeffnen(p)}>
+          <button className="btn ghost small" disabled={speichert} onClick={() => wiederOeffnen(p)}>
             <Icon name="zurueckholen" /> Wieder öffnen
           </button>
         ) : istLaufend(p) ? (
@@ -181,7 +185,7 @@ export function ProjektePanel({
           </button>
         )}
         {!p.archiviert && (
-          <button className="btn ghost small" title="Projekt abschließen — die erfassten Zeiten bleiben" onClick={() => beenden(p)}>
+          <button className="btn ghost small" title="Projekt abschließen — die erfassten Zeiten bleiben" disabled={speichert} onClick={() => beenden(p)}>
             <Icon name="archiv" /> Beenden
           </button>
         )}
@@ -220,7 +224,7 @@ export function ProjektePanel({
             />
           ))}
         </div>
-        <button className="btn" type="submit"><Icon name="plus" /> Eröffnen</button>
+        <button className="btn" type="submit" disabled={speichert}><Icon name="plus" /> Eröffnen</button>
       </form>
       {error && <div className="form-error" role="alert"><Icon name="warnung" /> {error}</div>}
 

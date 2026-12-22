@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { api, fehlerText } from "./api";
+import { useAktion } from "./aktion";
+import { api, fehlerText, NichtAngemeldet } from "./api";
 import { BildEditor } from "./BildEditor";
-import { kopfApi, kopfSetzen, useKopf, type Kopf } from "./kopf";
+import { kopfAendern, useKopf, type Kopf } from "./kopf";
+import { useMeldung } from "./ui";
+import { useOrtssuche, type Ort } from "./ortssuche";
+import { wetterNeuLaden } from "./wetterStand";
 import { Icon } from "./Icon";
 import {
   akzentSetzen, breiteSetzen, BREITEN, HAEUTE, hautSetzen, useHaut, type Haut,
@@ -38,8 +42,7 @@ export function Einstellungen({
   onReihenfolgeZuruecksetzen: () => void;
   versteckt: number;
 }) {
-  const [toast, setToast] = useState<string | null>(null);
-  const melde = (t: string) => { setToast(t); setTimeout(() => setToast(null), 3500); };
+  const [toast, melde] = useMeldung();
 
   return (
     <div className="profil">
@@ -57,14 +60,6 @@ export function Einstellungen({
       {toast && <div className="toast" role="status">{toast}</div>}
     </div>
   );
-}
-
-/** Ein Treffer der Ortssuche (Wetter-Standort). */
-interface Ort {
-  label: string;
-  lat: number;
-  lon: number;
-  einwohner: number | null;
 }
 
 /** Ein Abschnitt mit Titel und erklaerender Unterzeile. */
@@ -362,31 +357,20 @@ function StartseiteBlock({ melde, name }: { melde: (t: string) => void; name: st
 
   async function aendern(teil: Partial<Kopf>, meldung?: string) {
     setFehler(null);
-    // Sofort anzeigen, dann erst schicken: ein Regler, der auf die Antwort
-    // des Servers wartet, ruckelt.
-    kopfSetzen({ ...kopf, ...teil });
     try {
-      const neu = await kopfApi.setzen(teil);
-      kopfSetzen(neu);
+      await kopfAendern(teil);
       if (meldung) melde(meldung);
     } catch (e) {
-      setFehler(e instanceof Error ? e.message : "Ändern nicht möglich.");
-      // Zurueckholen, was der Server wirklich hat.
-      kopfApi.lesen().then(kopfSetzen).catch(() => { /* dann bleibt es stehen */ });
+      if (e instanceof NichtAngemeldet) return;
+      setFehler(`Nicht gespeichert: ${e instanceof Error ? e.message : "Ändern nicht möglich."}`);
     }
   }
 
   async function bildUebernehmen(datenUrl: string) {
-    setFehler(null);
     setLaeuft(true);
-    try {
-      await aendern({ bild: datenUrl }, "Kopfbild gesetzt.");
-    } catch (e) {
-      setFehler(e instanceof Error ? e.message : "Das Bild ließ sich nicht setzen.");
-    } finally {
-      setLaeuft(false);
-      setZuschnitt(null);
-    }
+    await aendern({ bild: datenUrl }, "Kopfbild gesetzt."); // meldet Fehler selbst
+    setLaeuft(false);
+    setZuschnitt(null);
   }
 
   return (
@@ -620,25 +604,17 @@ function DashboardBlock({
 }) {
   const [ort, setOrt] = useState<{ label: string } | null>(null);
   const [suche, setSuche] = useState("");
-  const [treffer, setTreffer] = useState<Ort[] | null>(null);
   const [aendere, setAendere] = useState(false);
+  const { treffer, fehler: suchFehler } = useOrtssuche(suche, aendere);
 
   useEffect(() => {
     api<{ label: string } | null>("/wetter/location").then(setOrt).catch(() => setOrt(null));
   }, []);
 
-  useEffect(() => {
-    if (!aendere) return;
-    const q = suche.trim();
-    if (q.length < 2) { setTreffer(null); return; }
-    const t = setTimeout(() => {
-      api<Ort[]>(`/wetter/orte?q=${encodeURIComponent(q)}`).then(setTreffer).catch(() => setTreffer([]));
-    }, 350);
-    return () => clearTimeout(t);
-  }, [suche, aendere]);
+  const { laeuft, ausfuehren } = useAktion(melde);
 
-  async function waehle(o: Ort) {
-    try {
+  const waehle = (o: Ort) =>
+    ausfuehren(async () => {
       const neu = await api<{ label: string }>("/wetter/location", {
         method: "POST",
         body: JSON.stringify({ label: o.label, lat: o.lat, lon: o.lon }),
@@ -646,12 +622,9 @@ function DashboardBlock({
       setOrt(neu);
       setAendere(false);
       setSuche("");
-      setTreffer(null);
-      melde(`Standort auf ${neu.label} gesetzt — beim nächsten Laden zeigt das Wetter dorthin.`);
-    } catch (e) {
-      melde(e instanceof Error ? e.message : "Standort ließ sich nicht setzen.");
-    }
-  }
+      wetterNeuLaden();
+      melde(`Standort auf ${neu.label} gesetzt.`);
+    });
 
   return (
     <Block titel="Dashboard" erklaerung="Welche Module du siehst, in welcher Reihenfolge — und wo das Wetter herkommt.">
@@ -660,7 +633,7 @@ function DashboardBlock({
           <strong>Wetter-Standort</strong>
           <span>{ort?.label ?? "Keiner gesetzt — die Wetteranzeige bleibt leer."}</span>
         </div>
-        <button className="btn ghost small" onClick={() => { setAendere((a) => !a); setSuche(""); setTreffer(null); }}>
+        <button className="btn ghost small" onClick={() => { setAendere((a) => !a); setSuche(""); }}>
           <Icon name="ort" /> {aendere ? "Abbrechen" : "Ändern"}
         </button>
       </div>
@@ -673,6 +646,7 @@ function DashboardBlock({
             placeholder="Ort oder Postleitzahl"
             autoFocus
           />
+          {suchFehler && <span className="profil-hinweis" role="alert">{suchFehler}</span>}
           {treffer !== null && (
             <div className="tuer-treffer">
               {treffer.length === 0 && <span className="profil-hinweis">Nichts gefunden.</span>}
@@ -681,6 +655,7 @@ function DashboardBlock({
                   type="button"
                   key={`${o.lat},${o.lon}`}
                   className="tuer-treffer-zeile"
+                  disabled={laeuft}
                   onClick={() => waehle(o)}
                 >
                   <span>{o.label}</span>
@@ -729,7 +704,7 @@ function DatenBlock({ onBackups, melde }: { onBackups: () => void; melde: (t: st
   const [mieter, setMieter] = useState("");
   const [vermieter, setVermieter] = useState("");
   const [geladen, setGeladen] = useState<{ mieter: string; vermieter: string } | null>(null);
-  const [laeuft, setLaeuft] = useState(false);
+  const { laeuft, ausfuehren } = useAktion(melde);
 
   useEffect(() => {
     api<{ mieter: string; vermieter: string }>("/laermprotokoll/bericht")
@@ -739,21 +714,15 @@ function DatenBlock({ onBackups, melde }: { onBackups: () => void; melde: (t: st
 
   const geaendert = !!geladen && (mieter !== geladen.mieter || vermieter !== geladen.vermieter);
 
-  async function speichern() {
-    setLaeuft(true);
-    try {
+  const speichern = () =>
+    ausfuehren(async () => {
       const neu = await api<{ mieter: string; vermieter: string }>("/laermprotokoll/bericht", {
         method: "PUT",
         body: JSON.stringify({ mieter, vermieter }),
       });
       setGeladen(neu);
       melde("Berichtskopf gespeichert.");
-    } catch (e) {
-      melde(e instanceof Error ? e.message : "Speichern nicht möglich.");
-    } finally {
-      setLaeuft(false);
-    }
-  }
+    });
 
   return (
     <Block titel="Daten" erklaerung="Alles liegt in einer SQLite-Datei neben dem Programm und verlässt diesen Rechner nicht.">

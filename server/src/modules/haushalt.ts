@@ -1,6 +1,11 @@
 import { machRouter } from "../route.js";
 import { db, getSetting, setSetting, type Wert } from "../db.js";
+import { datumOderNull, datumPflicht, EingabeFehler, heuteLokal, istDatum } from "../eingabe.js";
 import { leseAuszug } from "./kontoauszug.js";
+import {
+  alsDate, betragNah, buchungsDatum, isoLokal, kontoLage, monatPlus, nameIn, ordneEin, p2, plusTage, WEIT_TAGE,
+  type Eingeordnet, type Regel, type Umfeld, type Vorhanden,
+} from "./kontoabgleich.js";
 import {
   fruehestes, jeMonat, tageZaehlen,
   type Diagramm, type ProfilBeitrag, type ProfilZahl,
@@ -62,8 +67,9 @@ async function einrichten(): Promise<void> {
     created_at TEXT NOT NULL
   );
 
-  -- Ein Eintrag je bereits gebuchtem Monat. Verhindert Doppelbuchungen und
-  -- markiert im Buchungsblatt, welche Zeile automatisch entstanden ist.
+  -- Ein Eintrag je erledigtem Monat. Verhindert Doppelbuchungen und markiert
+  -- im Buchungsblatt, welche Zeile automatisch entstanden ist. Ohne buchung_id
+  -- war die Einnahme in dem Monat pausiert: Er wird nie nachgebucht.
   CREATE TABLE IF NOT EXISTS einnahmen_laeufe (
     einnahme_id INTEGER NOT NULL,
     periode     TEXT NOT NULL,              -- YYYY-MM
@@ -126,6 +132,9 @@ async function einrichten(): Promise<void> {
   // erkennt ein spaeterer Import die Zeile wieder, auch aus einer anders
   // aufgebauten Datei desselben Kontos.
   if (!buchSpalten.has("bank_datum")) await db.exec("ALTER TABLE buchungen ADD COLUMN bank_datum TEXT");
+  // Beim Import ausdruecklich verneint: Diese Zahlung ist NICHT die
+  // wiederkehrende Einnahme des Monats. Der Lauf darf sie dann nicht dafuer halten.
+  if (!buchSpalten.has("ohne_regel")) await db.exec("ALTER TABLE buchungen ADD COLUMN ohne_regel INTEGER NOT NULL DEFAULT 0");
 
   // Vertragsfelder kamen nachtraeglich dazu — bestehende DBs nachziehen.
   const spalten = new Set(
@@ -154,23 +163,41 @@ async function einrichten(): Promise<void> {
 
 const now = () => new Date().toISOString();
 
-/** Heutiges Datum in LOKALER Zeit. toISOString() waere UTC und liefert nachts den Vortag. */
-function heuteLokal(): string {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+// --- Eingaben -------------------------------------------------------------
+
+/** Auf Cent gerundet. Das `+ 0` macht aus -0 eine 0, sonst steht „-0,00 €" da. */
+const aufCent = (n: number) => Math.round(n * 100) / 100 + 0;
+
+const GELD_MAX = 100_000_000;
+
+/** Ein Geldbetrag aus der Eingabe, auf Cent gerundet. */
+function geld(wert: unknown, nullErlaubt = false): number {
+  const n = typeof wert === "number" ? wert
+    : typeof wert === "string" && /^\d+(\.\d+)?$/.test(wert.trim()) ? Number(wert) : NaN;
+  const betrag = aufCent(n);
+  if (!Number.isFinite(betrag) || betrag < 0 || (betrag === 0 && !nullErlaubt))
+    throw new EingabeFehler(nullErlaubt ? "Der Betrag muss eine Zahl sein und darf nicht negativ sein." : "Bitte einen Betrag größer als 0 angeben.");
+  if (betrag > GELD_MAX) throw new EingabeFehler("Dieser Betrag ist zu groß.");
+  return betrag;
 }
 
-/** Date -> YYYY-MM-DD, lokal. */
-function isoLokal(d: Date): string {
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+/** Freitext oder null. */
+const text = (wert: unknown): string | null =>
+  typeof wert === "string" && wert.trim() ? wert.trim() : typeof wert === "number" ? String(wert) : null;
+
+const istMonat = (wert: unknown): wert is string => typeof wert === "string" && istDatum(`${wert}-01`);
+
+/** Ein Monat als JJJJ-MM; leer ist erlaubt. */
+function monatOderNull(wert: unknown, feld: string): string | null {
+  if (wert === undefined || wert === null || wert === "") return null;
+  if (!istMonat(wert)) throw new EingabeFehler(`${feld}: Diesen Monat gibt es nicht. Bitte das Jahr vierstellig angeben.`);
+  return wert;
 }
 
-const alsDate = (iso: string) => {
-  const [j, m, t] = iso.split("-").map(Number);
-  return new Date(j, m - 1, t);
-};
+/** Ob etwas laeuft oder pausiert. Nicht mitgeschickt heisst: bleibt, wie es war. */
+const aktivAus = (wert: unknown, bisher = 1) => (wert === undefined || wert === null ? bisher : wert === false || wert === 0 ? 0 : 1);
+
+const nichtGefunden = (was: string) => new EingabeFehler(`${was} gibt es nicht mehr.`, 404);
 
 /** Monatsanteil einer Position — Vergleichbarkeit ueber alle Intervalle. */
 const PRO_MONAT: Record<string, number> = {
@@ -182,27 +209,17 @@ const PRO_MONAT: Record<string, number> = {
 const monatsAnteil = (betrag: number, intervall: string) =>
   betrag * (PRO_MONAT[intervall] ?? 1);
 
-// --- Wiederkehrende Einnahmen ---------------------------------------------
+/** Unbekanntes zaehlte sonst still als monatlich. */
+function intervallAus(wert: unknown): string {
+  const i = String(wert ?? "monatlich");
+  if (!Object.hasOwn(PRO_MONAT, i)) throw new EingabeFehler("Dieses Intervall kenne ich nicht.");
+  return i;
+}
 
-const p2 = (n: number) => String(n).padStart(2, "0");
+// --- Wiederkehrende Einnahmen ---------------------------------------------
 
 /** Aktueller Monat als YYYY-MM in lokaler Zeit. */
 const periodeHeute = () => heuteLokal().slice(0, 7);
-
-/** Letzter Tag des Monats — der 31. wird im Februar zum 28./29. */
-function letzterTag(jahr: number, monat: number): number {
-  return new Date(jahr, monat, 0).getDate();
-}
-
-/**
- * Konkretes Buchungsdatum einer Periode. Ein Zahltag jenseits des Monatsendes
- * rutscht auf den letzten Tag — sonst faellt der 31. in halben Jahren aus.
- */
-function buchungsDatum(periode: string, tag: number): string {
-  const [j, m] = periode.split("-").map(Number);
-  const t = Math.min(Math.max(1, tag), letzterTag(j, m));
-  return `${periode}-${p2(t)}`;
-}
 
 /** Alle Monate von `start` bis einschliesslich `bis`, begrenzt durch `ende`. */
 function perioden(start: string, bis: string, ende: string | null): string[] {
@@ -262,28 +279,21 @@ async function einnahmenAusfuehren(opts: { nurId?: number; vorziehen?: boolean }
        * und bliebe als Geisterbetrag im Jahresbericht stehen.
        */
       const gebucht = await db.transaktion(async () => {
+        // „Jetzt buchen" holt den laufenden Monat auch zurueck, wenn seine
+        // Buchung geloescht wurde. Von selbst kommt sie nicht wieder.
+        if (vorziehen && periode === bis) await leerenLaufLoesen(e.id, periode);
         const schon = await db.eine(
           "SELECT 1 FROM einnahmen_laeufe WHERE einnahme_id = ? AND periode = ?", e.id, periode
         );
         if (schon) return false;
+        // Zwischen dem Lesen oben und hier kann jemand pausiert oder geloescht haben.
+        if (!(await db.eine("SELECT 1 FROM einnahmen WHERE id = ? AND aktiv = 1", e.id))) return false;
 
-        // Schon von Hand gebucht? Dann diese Buchung als die des Monats
-        // nehmen, statt eine zweite anzulegen. Erkannt am Namen als Empfaenger
-        // im selben Monat und einem Betrag hoechstens 10 % daneben — der Name
-        // allein reicht nicht, ein haeufiger Name steht auch an ganz anderen Eingaengen.
-        const vonHand = await db.eine<{ id: number; datum: string }>(
-          `SELECT b.id, b.datum FROM buchungen b
-            WHERE b.art = 'eingang' AND substr(b.datum, 1, 7) = ?
-              AND LOWER(TRIM(b.empfaenger)) = LOWER(TRIM(?))
-              AND ABS(b.betrag - ?) <= ? * 0.1
-              AND NOT EXISTS (SELECT 1 FROM einnahmen_laeufe l WHERE l.buchung_id = b.id)
-            ORDER BY ABS(b.betrag - ?), b.id LIMIT 1`,
-          periode, e.name, e.betrag, e.betrag, e.betrag
-        );
-        if (vonHand) {
+        const da = await schonGebucht(e, periode, faellig);
+        if (da) {
           await db.schreibe(
             "INSERT INTO einnahmen_laeufe (einnahme_id, periode, buchung_id, datum) VALUES (?, ?, ?, ?)",
-            e.id, periode, vonHand.id, vonHand.datum
+            e.id, periode, da.id, da.datum
           );
           return false;
         }
@@ -306,6 +316,70 @@ async function einnahmenAusfuehren(opts: { nurId?: number; vorziehen?: boolean }
 }
 
 /**
+ * Steht die Einnahme dieses Monats schon im Buch? Dann diese Buchung nehmen,
+ * statt eine zweite anzulegen.
+ *
+ * - Von Hand: der Name der Einnahme als Empfaenger, im selben Monat, hoechstens
+ *   10 % daneben. Der Name allein reicht nicht, ein haeufiger Name steht auch
+ *   an ganz anderen Eingaengen.
+ * - Aus dem Kontoauszug: Da steht als Empfaenger der Absender der Bank und der
+ *   Name eher im Verwendungszweck, und gebucht wird auch mal im Vormonat.
+ *   Ganz ohne Namen („ACME GmbH" gegen „Gehalt") nur, wenn Konto und Betrag
+ *   genau stimmen und keine zweite Zahlung infrage kommt.
+ */
+async function schonGebucht(e: EinnahmeRow, periode: string, faellig: string): Promise<{ id: number; datum: string } | null> {
+  const vonHand = await db.eine<{ id: number; datum: string }>(
+    `SELECT b.id, b.datum FROM buchungen b
+      WHERE b.art = 'eingang' AND b.ohne_regel = 0 AND substr(b.datum, 1, 7) = ?
+        AND LOWER(TRIM(b.empfaenger)) = LOWER(TRIM(?))
+        AND ABS(b.betrag - ?) <= ? * 0.1
+        AND NOT EXISTS (SELECT 1 FROM einnahmen_laeufe l WHERE l.buchung_id = b.id)
+      ORDER BY ABS(b.betrag - ?), b.id LIMIT 1`,
+    periode, e.name, e.betrag, e.betrag, e.betrag
+  );
+  if (vonHand) return vonHand;
+
+  const importiert = await db.alle<{ id: number; datum: string; betrag: number; empfaenger: string | null; notiz: string | null; konto: string | null }>(
+    `SELECT b.id, b.datum, b.betrag, b.empfaenger, b.notiz, b.konto FROM buchungen b
+      WHERE b.art = 'eingang' AND b.ohne_regel = 0 AND b.import_ref IS NOT NULL
+        AND COALESCE(b.bank_datum, b.datum) BETWEEN ? AND ?
+        AND NOT EXISTS (SELECT 1 FROM einnahmen_laeufe l WHERE l.buchung_id = b.id)
+      ORDER BY ABS(b.betrag - ?), b.id`,
+    plusTage(faellig, -WEIT_TAGE), plusTage(faellig, WEIT_TAGE), e.betrag
+  );
+  const nah = importiert.filter((b) => betragNah(e.betrag, b.betrag) && kontoLage(e.konto, b.konto) !== "anders");
+  const amNamen = nah.find((b) => nameIn(e.name, b));
+  if (amNamen) return amNamen;
+  const genau = nah.filter((b) => aufCent(b.betrag) === aufCent(e.betrag) && kontoLage(e.konto, b.konto) === "gleich");
+  return genau.length === 1 ? genau[0] : null;
+}
+
+/** Nimmt einen Monatseintrag zurueck, hinter dem keine Buchung (mehr) steht. */
+async function leerenLaufLoesen(id: number, periode: string): Promise<void> {
+  await db.schreibe(
+    `DELETE FROM einnahmen_laeufe WHERE einnahme_id = ? AND periode = ?
+        AND (buchung_id IS NULL OR NOT EXISTS (SELECT 1 FROM buchungen b WHERE b.id = einnahmen_laeufe.buchung_id))`,
+    id, periode
+  );
+}
+
+/**
+ * Eine Einnahme laeuft nach einer Pause weiter: Alle Monate davor, die noch
+ * offen sind, gelten als erledigt. Dauerhaft vermerkt statt nur uebergangen —
+ * sonst holte der naechste Lauf sie nach, und im Buch stuende Geld, das es
+ * nie gab.
+ */
+async function pauseVermerken(id: number, start: string, ende: string | null): Promise<void> {
+  for (const periode of perioden(start, monatPlus(periodeHeute(), -1), ende)) {
+    if (await db.eine("SELECT 1 FROM einnahmen_laeufe WHERE einnahme_id = ? AND periode = ?", id, periode)) continue;
+    await db.schreibe(
+      "INSERT INTO einnahmen_laeufe (einnahme_id, periode, buchung_id, datum) VALUES (?, ?, NULL, ?)",
+      id, periode, `${periode}-01`
+    );
+  }
+}
+
+/**
  * Derselbe Lauf, aber nie zwei davon gleichzeitig.
  *
  * Er haengt als Middleware vor JEDER Anfrage an dieses Modul; die Startseite
@@ -324,10 +398,13 @@ function einnahmenLauf(): Promise<number> {
   return laufendeAusfuehrung;
 }
 
-/** Summe der aktiven wiederkehrenden Einnahmen pro Monat. */
+/** Summe der wiederkehrenden Einnahmen, die in diesem Monat laufen — nicht der beendeten oder kuenftigen. */
 async function einnahmenProMonat(): Promise<number> {
+  const monat = periodeHeute();
   const r = await db.eine<{ s: number }>(
-    "SELECT COALESCE(SUM(betrag), 0) s FROM einnahmen WHERE aktiv = 1"
+    `SELECT COALESCE(SUM(betrag), 0) s FROM einnahmen
+      WHERE aktiv = 1 AND start <= ? AND (ende IS NULL OR ende = '' OR ende >= ?)`,
+    monat, monat
   );
   return r!.s;
 }
@@ -405,9 +482,11 @@ function vertragsInfo(f: VertragFelder): VertragsInfo | null {
   let verlaengert = false;
 
   if (verlaengerung > 0) {
+    // Immer vom eingetragenen Ende aus: Schrittweise weitergezaehlt wuerde aus
+    // dem 31. nach dem ersten kurzen Monat fuer immer ein 30. oder 28.
     // Obergrenze, damit ein uraltes Datum keine Endlosschleife baut.
-    for (let i = 0; i < 200 && kuendbarBis < heute; i++) {
-      laufzeitBis = plusMonate(laufzeitBis, verlaengerung);
+    for (let i = 1; i <= 1200 && kuendbarBis < heute; i++) {
+      laufzeitBis = plusMonate(f.vertrag_ende, verlaengerung * i);
       kuendbarBis = wert > 0 ? minusFrist(laufzeitBis, wert, einheit) : laufzeitBis;
       verlaengert = true;
     }
@@ -430,9 +509,7 @@ const FRIST_EINHEITEN = new Set(["tage", "wochen", "monate"]);
 
 /** Vertragsfelder aus dem Request lesen. Alles optional — ohne Enddatum kein Vertrag. */
 function vertragAusBody(b: Record<string, unknown>) {
-  const ende = /^\d{4}-\d{2}-\d{2}$/.test(String(b.vertrag_ende ?? ""))
-    ? String(b.vertrag_ende)
-    : null;
+  const ende = datumOderNull(b.vertrag_ende, "Laufzeitende");
   if (!ende) return { ende: null, wert: null, einheit: null, verlaengerung: null };
   const wertRoh = Math.round(Number(b.frist_wert));
   const wert = Number.isFinite(wertRoh) && wertRoh > 0 ? Math.min(wertRoh, 999) : null;
@@ -472,11 +549,12 @@ router.get("/fixkosten", async (_req, res) => {
     "SELECT * FROM fixkosten ORDER BY aktiv DESC, kategorie, name"
   );
   // Von Hand ausgeloeste Buchungen des laufenden Monats. Ueber die Buchung
-  // selbst verbunden: wer sie im Buchungsblatt loescht, sieht hier wieder „offen".
+  // selbst verbunden: wer sie im Buchungsblatt loescht oder in einen anderen
+  // Monat verschiebt, sieht hier wieder „offen".
   const gebucht = await db.alle<{ fixkost_id: number; datum: string; betrag: number }>(
     `SELECT f.fixkost_id, b.datum, b.betrag
        FROM fixkosten_buchungen f JOIN buchungen b ON b.id = f.buchung_id
-      WHERE f.periode = ? ORDER BY b.datum DESC`,
+      WHERE substr(b.datum, 1, 7) = ? ORDER BY b.datum DESC`,
     periodeHeute()
   );
   const jeId = new Map<number, { datum: string; betrag: number }>();
@@ -492,16 +570,15 @@ router.post("/fixkosten/:id/buchen", async (req, res) => {
   const f = await db.eine<{ id: number; name: string; betrag: number; kategorie: string | null; konto: string | null }>(
     "SELECT id, name, betrag, kategorie, konto FROM fixkosten WHERE id = ?", req.params.id
   );
-  if (!f) return res.status(404).json({ error: "Fixkost nicht gefunden" });
+  if (!f) throw nichtGefunden("Diese Fixkost");
   const b = req.body ?? {};
-  const betrag = b.betrag != null ? Number(b.betrag) : f.betrag;
-  if (!Number.isFinite(betrag) || betrag <= 0) return res.status(400).json({ error: "ungültiger Betrag" });
-  const datum = /^\d{4}-\d{2}-\d{2}$/.test(String(b.datum ?? "")) ? String(b.datum) : heuteLokal();
+  const betrag = geld(b.betrag ?? f.betrag);
+  const datum = datumOderNull(b.datum) ?? heuteLokal();
   const id = await db.transaktion(async () => {
     const info = await db.schreibe(
       `INSERT INTO buchungen (datum, art, betrag, kategorie, empfaenger, konto, notiz, created_at)
        VALUES (?, 'ausgang', ?, ?, ?, ?, ?, ?)`,
-      datum, betrag, f.kategorie || null, f.name, f.konto || null, b.notiz || null, now()
+      datum, betrag, f.kategorie || null, f.name, f.konto || null, text(b.notiz), now()
     );
     await db.schreibe(
       "INSERT INTO fixkosten_buchungen (fixkost_id, buchung_id, periode) VALUES (?, ?, ?)",
@@ -526,16 +603,15 @@ router.get("/vertraege", async (_req, res) => {
 router.post("/fixkosten", async (req, res) => {
   const b = req.body ?? {};
   const name = String(b.name ?? "").trim();
-  if (!name) return res.status(400).json({ error: "Name fehlt" });
-  const betrag = Number(b.betrag);
-  if (!Number.isFinite(betrag) || betrag < 0) return res.status(400).json({ error: "ungültiger Betrag" });
+  if (!name) throw new EingabeFehler("Bitte einen Namen angeben.");
+  const betrag = geld(b.betrag, true);
   const v = vertragAusBody(b);
   const info = await db.schreibe(
     `INSERT INTO fixkosten (name, betrag, intervall, faellig, konto, kategorie, aktiv, notiz,
                             vertrag_ende, frist_wert, frist_einheit, verlaengerung, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    name, betrag, String(b.intervall ?? "monatlich"), b.faellig || null,
-    b.konto || null, b.kategorie || null, b.aktiv === false ? 0 : 1, b.notiz || null,
+    name, betrag, intervallAus(b.intervall), text(b.faellig),
+    text(b.konto), text(b.kategorie), aktivAus(b.aktiv), text(b.notiz),
     v.ende, v.wert, v.einheit, v.verlaengerung, now()
   );
   res.json({ id: info.id });
@@ -544,16 +620,17 @@ router.post("/fixkosten", async (req, res) => {
 router.put("/fixkosten/:id", async (req, res) => {
   const b = req.body ?? {};
   const name = String(b.name ?? "").trim();
-  if (!name) return res.status(400).json({ error: "Name fehlt" });
-  const betrag = Number(b.betrag);
-  if (!Number.isFinite(betrag) || betrag < 0) return res.status(400).json({ error: "ungültiger Betrag" });
+  if (!name) throw new EingabeFehler("Bitte einen Namen angeben.");
+  const betrag = geld(b.betrag, true);
   const v = vertragAusBody(b);
+  const vorher = await db.eine<{ aktiv: number }>("SELECT aktiv FROM fixkosten WHERE id=?", req.params.id);
+  if (!vorher) throw nichtGefunden("Diese Fixkost");
   await db.schreibe(
     `UPDATE fixkosten SET name=?, betrag=?, intervall=?, faellig=?, konto=?, kategorie=?, aktiv=?, notiz=?,
                           vertrag_ende=?, frist_wert=?, frist_einheit=?, verlaengerung=?
       WHERE id=?`,
-    name, betrag, String(b.intervall ?? "monatlich"), b.faellig || null,
-    b.konto || null, b.kategorie || null, b.aktiv === false ? 0 : 1, b.notiz || null,
+    name, betrag, intervallAus(b.intervall), text(b.faellig),
+    text(b.konto), text(b.kategorie), aktivAus(b.aktiv, vorher.aktiv), text(b.notiz),
     v.ende, v.wert, v.einheit, v.verlaengerung, req.params.id
   );
   res.json({ ok: true });
@@ -601,7 +678,7 @@ router.get("/summary", async (_req, res) => {
     jeKonto: sortiert(jeKonto),
     jeKategorie: sortiert(jeKategorie),
     einnahmenProMonat: einnahmen,
-    uebrigProMonat: einnahmen - proMonat,
+    uebrigProMonat: aufCent(einnahmen - proMonat),
   });
 });
 
@@ -636,12 +713,7 @@ router.get("/tile", async (_req, res) => {
     monat
   ))!;
 
-  const schulden = (await db.eine<{ offen: number; anzahl: number }>(
-    `SELECT COALESCE(SUM(MAX(0, s.gesamt - COALESCE(
-              (SELECT SUM(betrag) FROM schulden_zahlungen z WHERE z.schuld_id = s.id), 0))), 0) AS offen,
-            COUNT(*) AS anzahl
-       FROM schulden s WHERE s.erledigt = 0`
-  ))!;
+  const schulden = await offeneAussenstaende();
 
   // Naechster Zahltag ueber alle aktiven Einnahmen — der frueheste gewinnt.
   const aktive = await db.alle<EinnahmeRow>("SELECT * FROM einnahmen WHERE aktiv = 1");
@@ -678,9 +750,9 @@ router.get("/tile", async (_req, res) => {
   res.json({
     fixProMonat,
     einnahmenProMonat: einnahmen,
-    uebrigProMonat: einnahmen - fixProMonat,
-    monat: { ...saldo, uebertrag, saldo: uebertrag + saldo.ein - saldo.aus },
-    schuldenOffen: schulden.offen,
+    uebrigProMonat: aufCent(einnahmen - fixProMonat),
+    monat: { ein: aufCent(saldo.ein), aus: aufCent(saldo.aus), uebertrag, saldo: aufCent(uebertrag + saldo.ein - saldo.aus) },
+    schuldenOffen: schulden.summe,
     schuldenAnzahl: schulden.anzahl,
     naechsteEinnahme: naechste,
     naechsteFrist: frist,
@@ -717,9 +789,11 @@ router.get("/einnahmen", async (_req, res) => {
     out.push({
       ...e,
       naechster: e.aktiv ? await naechsterTermin(e) : null,
+      // Ueber die Buchung verbunden: Pausenmonate und Geloeschtes sind nicht gebucht.
       zuletzt:
         (await db.eine<{ periode: string; datum: string }>(
-          "SELECT periode, datum FROM einnahmen_laeufe WHERE einnahme_id = ? ORDER BY periode DESC LIMIT 1",
+          `SELECT l.periode, b.datum FROM einnahmen_laeufe l JOIN buchungen b ON b.id = l.buchung_id
+            WHERE l.einnahme_id = ? ORDER BY l.periode DESC LIMIT 1`,
           e.id
         )) ?? null,
     });
@@ -727,27 +801,24 @@ router.get("/einnahmen", async (_req, res) => {
   res.json(out);
 });
 
-/** Gemeinsame Pruefung fuer POST und PUT. */
-function einnahmeAusBody(b: Record<string, unknown>) {
-  const name = String(b.name ?? "").trim();
-  if (!name) return { error: "Name fehlt" as const };
-  const betrag = Number(b.betrag);
-  if (!Number.isFinite(betrag) || betrag < 0) return { error: "ungültiger Betrag" as const };
-  const tag = Math.min(31, Math.max(1, Math.round(Number(b.tag)) || 1));
-  const start = /^\d{4}-\d{2}$/.test(String(b.start ?? "")) ? String(b.start) : periodeHeute();
-  const ende = /^\d{4}-\d{2}$/.test(String(b.ende ?? "")) ? String(b.ende) : null;
+/** Gemeinsame Pruefung fuer POST und PUT. `bisher` ist der Stand von `aktiv` vor der Aenderung. */
+function einnahmeAusBody(b: Record<string, unknown>, bisher = 1) {
+  const name = text(b.name);
+  if (!name) throw new EingabeFehler("Bitte einen Namen angeben.");
+  const start = monatOderNull(b.start, "Start") ?? periodeHeute();
+  const ende = monatOderNull(b.ende, "Ende");
+  if (ende && ende < start) throw new EingabeFehler("Das Ende darf nicht vor dem Start liegen.");
   return {
-    name, betrag, tag, start, ende,
-    kategorie: (b.kategorie as string) || null,
-    konto: (b.konto as string) || null,
-    notiz: (b.notiz as string) || null,
-    aktiv: b.aktiv === false || b.aktiv === 0 ? 0 : 1,
+    name, start, ende,
+    betrag: geld(b.betrag, true),
+    tag: Math.min(31, Math.max(1, Math.round(Number(b.tag)) || 1)),
+    kategorie: text(b.kategorie), konto: text(b.konto), notiz: text(b.notiz),
+    aktiv: aktivAus(b.aktiv, bisher),
   };
 }
 
 router.post("/einnahmen", async (req, res) => {
   const v = einnahmeAusBody(req.body ?? {});
-  if ("error" in v) return res.status(400).json({ error: v.error });
   const info = await db.schreibe(
     `INSERT INTO einnahmen (name, betrag, tag, kategorie, konto, notiz, start, ende, aktiv, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -759,14 +830,20 @@ router.post("/einnahmen", async (req, res) => {
 });
 
 router.put("/einnahmen/:id", async (req, res) => {
-  const v = einnahmeAusBody(req.body ?? {});
-  if ("error" in v) return res.status(400).json({ error: v.error });
-  await db.schreibe(
-    `UPDATE einnahmen SET name=?, betrag=?, tag=?, kategorie=?, konto=?, notiz=?, start=?, ende=?, aktiv=?
-      WHERE id=?`,
-    v.name, v.betrag, v.tag, v.kategorie, v.konto, v.notiz, v.start, v.ende, v.aktiv, req.params.id
-  );
-  const gebucht = await einnahmenAusfuehren({ nurId: Number(req.params.id) });
+  const id = Number(req.params.id);
+  await db.transaktion(async () => {
+    const vorher = await db.eine<EinnahmeRow>("SELECT * FROM einnahmen WHERE id=?", id);
+    if (!vorher) throw nichtGefunden("Diese Einnahme");
+    const v = einnahmeAusBody(req.body ?? {}, vorher.aktiv);
+    await db.schreibe(
+      `UPDATE einnahmen SET name=?, betrag=?, tag=?, kategorie=?, konto=?, notiz=?, start=?, ende=?, aktiv=?
+        WHERE id=?`,
+      v.name, v.betrag, v.tag, v.kategorie, v.konto, v.notiz, v.start, v.ende, v.aktiv, id
+    );
+    // Im selben Zug, damit kein Lauf dazwischen die Pausenmonate bucht.
+    if (!vorher.aktiv && v.aktiv) await pauseVermerken(id, vorher.start < v.start ? vorher.start : v.start, v.ende);
+  });
+  const gebucht = await einnahmenAusfuehren({ nurId: id });
   res.json({ ok: true, gebucht });
 });
 
@@ -843,6 +920,10 @@ router.get("/vorschlaege", async (_req, res) => {
   });
 });
 
+/** Ein Tag, den es gibt, zwischen 1900 und 2100 — dieselbe Grenze wie `istDatum`. */
+const ECHTES_DATUM = `datum GLOB '[12][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]'
+  AND datum BETWEEN '1900-01-01' AND '2100-12-31' AND COALESCE(date(datum), '') = datum`;
+
 router.get("/buchungen", async (req, res) => {
   const from = String(req.query.from ?? "0000-00-00");
   const to = String(req.query.to ?? "9999-99-99");
@@ -854,30 +935,41 @@ router.get("/buchungen", async (req, res) => {
   res.json(rows);
 });
 
+/**
+ * Buchungen, deren Datum es nicht gibt oder das nicht gemeint sein kann. Frueher
+ * wurde aus einem zweistellig getippten Jahr das Jahr 0026. Solche Zeilen
+ * stehen in keinem Monatsblatt — hier sind sie zu finden und zu berichtigen.
+ */
+router.get("/buchungen/unstimmig", async (_req, res) => {
+  res.json(await db.alle(`SELECT * FROM buchungen WHERE NOT (${ECHTES_DATUM}) ORDER BY id DESC`));
+});
+
+function buchungAusBody(b: Record<string, unknown>) {
+  return {
+    datum: datumPflicht(b.datum),
+    art: b.art === "eingang" ? "eingang" : "ausgang",
+    betrag: geld(b.betrag),
+    kategorie: text(b.kategorie), empfaenger: text(b.empfaenger), konto: text(b.konto), notiz: text(b.notiz),
+  };
+}
+
 router.post("/buchungen", async (req, res) => {
-  const b = req.body ?? {};
-  if (!b.datum) return res.status(400).json({ error: "Datum fehlt" });
-  const betrag = Number(b.betrag);
-  if (!Number.isFinite(betrag) || betrag <= 0) return res.status(400).json({ error: "ungültiger Betrag" });
-  const art = b.art === "eingang" ? "eingang" : "ausgang";
+  const b = buchungAusBody(req.body ?? {});
   const info = await db.schreibe(
     `INSERT INTO buchungen (datum, art, betrag, kategorie, empfaenger, konto, notiz, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    b.datum, art, betrag, b.kategorie || null, b.empfaenger || null, b.konto || null, b.notiz || null, now()
+    b.datum, b.art, b.betrag, b.kategorie, b.empfaenger, b.konto, b.notiz, now()
   );
   res.json({ id: info.id });
 });
 
 router.put("/buchungen/:id", async (req, res) => {
-  const b = req.body ?? {};
-  const betrag = Number(b.betrag);
-  if (!b.datum) return res.status(400).json({ error: "Datum fehlt" });
-  if (!Number.isFinite(betrag) || betrag <= 0) return res.status(400).json({ error: "ungültiger Betrag" });
-  await db.schreibe(
+  const b = buchungAusBody(req.body ?? {});
+  const info = await db.schreibe(
     `UPDATE buchungen SET datum=?, art=?, betrag=?, kategorie=?, empfaenger=?, konto=?, notiz=? WHERE id=?`,
-    b.datum, b.art === "eingang" ? "eingang" : "ausgang", betrag,
-    b.kategorie || null, b.empfaenger || null, b.konto || null, b.notiz || null, req.params.id
+    b.datum, b.art, b.betrag, b.kategorie, b.empfaenger, b.konto, b.notiz, req.params.id
   );
+  if (!info.zeilen) throw nichtGefunden("Diese Buchung");
   res.json({ ok: true });
 });
 
@@ -941,8 +1033,9 @@ const UEBERTRAG_AB = "haushalt_uebertrag_ab";
 /** Startmonat der Rechnung: eingestellt, sonst der Monat der ersten Buchung. */
 async function uebertragAb(): Promise<string | null> {
   const gesetzt = await getSetting(UEBERTRAG_AB);
-  if (gesetzt && /^\d{4}-\d{2}$/.test(gesetzt)) return gesetzt;
-  const erste = await db.eine<{ d: string | null }>("SELECT MIN(datum) d FROM buchungen");
+  if (istMonat(gesetzt)) return gesetzt;
+  // Eine Buchung im Jahr 0026 ist ein Tippfehler und kein Anfang.
+  const erste = await db.eine<{ d: string | null }>(`SELECT MIN(datum) d FROM buchungen WHERE ${ECHTES_DATUM}`);
   return erste?.d ? erste.d.slice(0, 7) : null;
 }
 
@@ -956,11 +1049,11 @@ async function uebertragVor(periode: string): Promise<number> {
     `${ab}-01`, `${periode}-01`
   ))!;
   // Gegen Gleitkomma-Krumen hinter der zweiten Nachkommastelle — es geht um Cent.
-  return Math.round(r.s * 100) / 100;
+  return aufCent(r.s);
 }
 
 router.get("/uebertrag", async (req, res) => {
-  const monat = /^\d{4}-\d{2}$/.test(String(req.query.monat ?? "")) ? String(req.query.monat) : periodeHeute();
+  const monat = istMonat(req.query.monat) ? req.query.monat : periodeHeute();
   res.json({
     monat,
     ab: await uebertragAb(),
@@ -970,8 +1063,7 @@ router.get("/uebertrag", async (req, res) => {
 });
 
 router.put("/uebertrag", async (req, res) => {
-  const ab = String(req.body?.ab ?? "");
-  if (ab && !/^\d{4}-\d{2}$/.test(ab)) return res.status(400).json({ error: "Monat als JJJJ-MM angeben" });
+  const ab = monatOderNull(req.body?.ab, "Startmonat");
   if (ab) await setSetting(UEBERTRAG_AB, ab);
   else await db.schreibe("DELETE FROM settings WHERE key = ?", UEBERTRAG_AB);
   res.json({ ok: true, ab: await uebertragAb() });
@@ -979,73 +1071,66 @@ router.put("/uebertrag", async (req, res) => {
 
 // --- Kontoauszug importieren -------------------------------------------------
 
+/** Die Einnahme, deren Monat diese Zahlung erledigt — so, wie sie in der Vorschau stehen blieb. */
+type Zuordnung = { id: number; periode: string } | null;
+
 type ImportZeile = {
   ref: string; datum: string; art: "eingang" | "ausgang"; betrag: number;
   empfaenger: string | null; notiz: string | null; kategorie?: string | null;
   /** Haushaltsdatum, wenn es vom Buchungstag der Bank abweicht (Monatswechsel). */
   buchen_am?: string | null;
+  einnahme?: Zuordnung;
+  /** Vorgeschlagen, aber abgewaehlt: Das ist nicht die wiederkehrende Einnahme. */
+  ohne_regel?: boolean;
+  /** Galt als schon importiert und wurde trotzdem angehakt. */
+  trotzdem?: boolean;
 };
 
-const TAG_MS = 86_400_000;
-/** Abstand zweier YYYY-MM-DD in ganzen Tagen. */
-const tageZwischen = (a: string, b: string) =>
-  Math.abs(Math.round((alsDate(a).getTime() - alsDate(b).getTime()) / TAG_MS));
-const plusTage = (iso: string, n: number) => {
-  const d = alsDate(iso);
-  d.setDate(d.getDate() + n);
-  return isoLokal(d);
-};
-/** Der Erste des Folgemonats. */
-const ersterDanach = (iso: string) => {
-  const d = alsDate(iso);
-  return isoLokal(new Date(d.getFullYear(), d.getMonth() + 1, 1));
-};
-
-// Monatswechsel: Was im Haushaltsbuch am 1. steht, bucht die Bank oft schon
-// ein paar Tage vorher (Buergergeld zum Monatsende, Lastschriften vor dem
-// Wochenende). Ab diesem Tag im Monat gilt eine Zahlung als „frueh dran".
-const FRUEH_AB_TAG = 24;
-// Normaler Abstand zwischen Handbuchung und Bank — und der erweiterte, wenn
-// die Handbuchung am 1.-3. steht und die Bank im Vormonat gebucht hat.
-const NAH_TAGE = 5;
-const WECHSEL_TAGE = 10;
-
-const tagImMonat = (iso: string) => Number(iso.slice(8, 10));
-const falteName = (s: string | null | undefined) =>
-  (s ?? "").toLowerCase()
-    .replace(/ä/g, "ae").replace(/ö/g, "oe").replace(/ü/g, "ue").replace(/ß/g, "ss")
-    .replace(/[^a-z0-9]/g, "");
-
-/** Passt eine Handbuchung (Datum `hand`) zeitlich zu einer Bankzeile (Datum `bank`)? Liefert den Abstand oder null. */
-function abstand(hand: string, bank: string): number | null {
-  const t = tageZwischen(hand, bank);
-  if (t <= NAH_TAGE) return t;
-  // Ueber den Monatswechsel: Bank frueh im alten Monat, Hand am Anfang des neuen.
-  if (t <= WECHSEL_TAGE && hand > bank && hand.slice(0, 7) !== bank.slice(0, 7) && tagImMonat(hand) <= 3) return t;
-  return null;
-}
-
-type Vorhanden = {
-  id: number; datum: string; art: string; betrag: number; empfaenger: string | null;
-  kategorie: string | null; konto: string | null; import_ref: string | null; bank_datum: string | null;
-};
-type Bankzeile = { empfaenger: string | null; notiz: string | null; art: string; betrag: number; datum: string };
-
-/** Steht `name` (mind. drei Zeichen) im Empfaenger oder Verwendungszweck? */
-function nameIn(name: string, z: Bankzeile): boolean {
-  const n = falteName(name);
-  return n.length >= 3 && (falteName(z.empfaenger).includes(n) || falteName(z.notiz).includes(n));
+/** Alles, woran `ordneEin` die Zeilen misst. */
+async function umfeldFuer(konto: string, von: string, bis: string): Promise<Umfeld> {
+  const vorhanden = await db.alle<Vorhanden>(
+    `SELECT b.id, b.datum, b.art, b.betrag, b.empfaenger, b.kategorie, b.konto, b.import_ref, b.bank_datum,
+            (SELECT e.name FROM einnahmen_laeufe l JOIN einnahmen e ON e.id = l.einnahme_id
+              WHERE l.buchung_id = b.id LIMIT 1) AS einnahme,
+            (SELECT f.name FROM fixkosten_buchungen fb JOIN fixkosten f ON f.id = fb.fixkost_id
+              WHERE fb.buchung_id = b.id LIMIT 1) AS fixkost
+       FROM buchungen b WHERE b.datum BETWEEN ? AND ?`,
+    plusTage(von, -(WEIT_TAGE + 1)), plusTage(bis, WEIT_TAGE + 1)
+  );
+  // Ein Monat ist erledigt, wenn seine Buchung noch da ist oder er in eine
+  // Pause fiel. Wurde die Buchung geloescht, darf der Auszug sie ersetzen.
+  const belegt = await db.alle<{ einnahme_id: number; periode: string }>(
+    `SELECT l.einnahme_id, l.periode FROM einnahmen_laeufe l
+      WHERE l.buchung_id IS NULL OR EXISTS (SELECT 1 FROM buchungen b WHERE b.id = l.buchung_id)`
+  );
+  return {
+    konto,
+    vorhanden,
+    importiert: await db.alle(
+      "SELECT id, import_ref AS ref, art, konto, datum, empfaenger FROM buchungen WHERE import_ref IS NOT NULL"
+    ),
+    regeln: await db.alle<Regel>("SELECT id, name, betrag, tag, konto, kategorie, start, ende FROM einnahmen WHERE aktiv = 1"),
+    belegt: new Set(belegt.map((l) => `${l.einnahme_id}|${l.periode}`)),
+    fixkosten: await db.alle("SELECT name, betrag, faellig FROM fixkosten WHERE aktiv = 1"),
+    verlauf: await db.alle(
+      "SELECT empfaenger, art, datum, betrag, kategorie FROM buchungen WHERE empfaenger IS NOT NULL ORDER BY datum, id"
+    ),
+  };
 }
 
 /**
  * Liest den Auszug und sortiert jede Zeile ein. Schreibt nichts.
  *
  * - `importiert`: schon uebernommen — am Fingerabdruck erkannt oder, wenn die
- *   Datei anders aussieht als beim letzten Mal, an Buchungstag + Betrag.
- * - `erfasst`: vermutlich schon von Hand eingetragen (gleiche Richtung, gleicher
- *   Betrag, nahe beieinander — ueber den Monatswechsel bis zehn Tage).
+ *   Datei anders aussieht als beim letzten Mal, an Buchungstag + Betrag, beides
+ *   nur auf demselben Konto.
+ * - `erfasst`: vermutlich schon gebucht (gleiche Richtung, gleicher Betrag, nahe
+ *   beieinander). Wiederkehrende Einnahmen und gebuchte Fixkosten duerfen bis
+ *   zu 10 % und zehn Tage danebenliegen.
  * - `neu`: fehlt im Haushaltsbuch. Gehoert sie erkennbar zum Folgemonat, steht
  *   in `buchen_am` der 1. des Folgemonats und in `grund` warum.
+ *
+ * Die Regeln dazu stehen in `kontoabgleich.ts`.
  *
  * Mit `von`/`bis` zaehlt nur dieser Ausschnitt; der Rest der Datei hilft
  * trotzdem beim Abgleich (die Zahlung vom 30.10. fuer den 01.11.).
@@ -1053,126 +1138,37 @@ function nameIn(name: string, z: Bankzeile): boolean {
  * sind entweder doppelt, falsch oder liefen ueber ein anderes Konto.
  */
 router.post("/import/vorschau", async (req, res) => {
-  const text = String(req.body?.text ?? "");
-  if (!text.trim()) return res.status(400).json({ error: "Die Datei ist leer." });
+  const inhalt = String(req.body?.text ?? "");
+  if (!inhalt.trim()) throw new EingabeFehler("Die Datei ist leer.");
   let auszug;
-  try { auszug = leseAuszug(text); }
-  catch (e) { return res.status(400).json({ error: (e as Error).message }); }
+  try { auszug = leseAuszug(inhalt); }
+  catch (e) { throw new EingabeFehler((e as Error).message); }
 
-  const isoOk = (v: unknown) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
-  let von = isoOk(req.body?.von) ? String(req.body.von) : auszug.von;
-  let bis = isoOk(req.body?.bis) ? String(req.body.bis) : auszug.bis;
+  let von = istDatum(req.body?.von) ? req.body.von : auszug.von;
+  let bis = istDatum(req.body?.bis) ? req.body.bis : auszug.bis;
   if (von > bis) [von, bis] = [bis, von];
-  const konto = req.body?.konto ? String(req.body.konto).trim() : "";
+  const konto = text(req.body?.konto) ?? "";
 
-  const vorhanden = await db.alle<Vorhanden>(
-    `SELECT id, datum, art, betrag, empfaenger, kategorie, konto, import_ref, bank_datum
-       FROM buchungen WHERE datum BETWEEN ? AND ?`,
-    plusTage(auszug.von < von ? auszug.von : von, -(WECHSEL_TAGE + 1)),
-    plusTage(auszug.bis > bis ? auszug.bis : bis, WECHSEL_TAGE + 1)
-  );
-  const refs = new Set(
-    (await db.alle<{ r: string }>("SELECT import_ref r FROM buchungen WHERE import_ref IS NOT NULL")).map((x) => x.r)
-  );
-
-  // Kategorie vorschlagen: die zuletzt benutzte fuer denselben Empfaenger.
-  const katRows = await db.alle<{ e: string; k: string }>(
-    `SELECT LOWER(empfaenger) e, kategorie k FROM buchungen
-      WHERE empfaenger IS NOT NULL AND kategorie IS NOT NULL ORDER BY datum ASC, id ASC`
-  );
-  const katJe = new Map(katRows.map((r) => [r.e, r.k]));
-
-  // Was gehoert zum 1.? Einnahmen und Fixkosten mit Zahltag 1.-3., dazu
-  // Empfaenger, die er bisher fast immer am Monatsanfang gebucht hat.
-  const einnahmen = await db.alle<{ name: string; betrag: number; tag: number }>(
-    "SELECT name, betrag, tag FROM einnahmen WHERE aktiv = 1"
-  );
-  const fixkosten = await db.alle<{ name: string; betrag: number; faellig: string | null }>(
-    "SELECT name, betrag, faellig FROM fixkosten WHERE aktiv = 1"
-  );
-  const monatsanfang = await db.alle<{ e: string; art: string; anfang: number; n: number }>(
-    `SELECT LOWER(empfaenger) e, art,
-            SUM(CASE WHEN CAST(substr(datum, 9, 2) AS INTEGER) <= 3 THEN 1 ELSE 0 END) anfang, COUNT(*) n
-       FROM buchungen WHERE empfaenger IS NOT NULL AND import_ref IS NULL GROUP BY LOWER(empfaenger), art`
-  );
-  function gehoertZumFolgemonat(z: Bankzeile): string | null {
-    if (tagImMonat(z.datum) < FRUEH_AB_TAG) return null;
-    if (z.art === "eingang") {
-      const e = einnahmen.find((e) => e.tag <= 3 && nameIn(e.name, z) && Math.abs(e.betrag - z.betrag) <= e.betrag * 0.1);
-      if (e) return `Einnahme „${e.name}“ kommt zum ${e.tag}.`;
-    } else {
-      const f = fixkosten.find((f) => {
-        const tag = Number.parseInt(f.faellig ?? "", 10);
-        return tag >= 1 && tag <= 3 && Math.abs(f.betrag - z.betrag) < 0.005 && nameIn(f.name, z);
-      });
-      if (f) return `Fixkosten „${f.name}“ fällig zum ${Number.parseInt(f.faellig ?? "", 10)}.`;
-    }
-    const h = z.empfaenger
-      ? monatsanfang.find((m) => m.e === z.empfaenger!.toLowerCase() && m.art === z.art)
-      : undefined;
-    if (h && h.n >= 2 && h.anfang / h.n >= 0.75) return `„${z.empfaenger}“ steht bei dir sonst am Monatsanfang`;
-    return null;
-  }
-
-  // Erst die schon importierten Zeilen erkennen, dann die Handbuchungen —
-  // jede vorhandene Buchung zaehlt hoechstens fuer eine Auszugszeile.
-  const vergeben = new Set<number>();
-  for (const v of vorhanden) if (v.import_ref && refs.has(v.import_ref) && auszug.zeilen.some((z) => z.ref === v.import_ref)) vergeben.add(v.id);
-  const bankTag = (v: Vorhanden) => v.bank_datum ?? v.datum;
-  const wieder = auszug.zeilen.map((z) => {
-    if (refs.has(z.ref)) return true;
-    // Andere Datei, gleiche Zahlung: gleicher Buchungstag, Betrag, Richtung.
-    const v = vorhanden.find((v) =>
-      v.import_ref && !vergeben.has(v.id) && v.art === z.art &&
-      Math.abs(v.betrag - z.betrag) < 0.005 && bankTag(v) === z.datum
-    );
-    if (v) vergeben.add(v.id);
-    return !!v;
-  });
-
-  const alle = auszug.zeilen.map((z, i) => {
-    if (wieder[i]) return { ...z, status: "importiert" as const, kategorie: null, treffer: null, buchen_am: null, grund: null };
-    let treffer: Vorhanden | null = null;
-    let bester = Infinity;
-    for (const v of vorhanden) {
-      if (v.import_ref || vergeben.has(v.id) || v.art !== z.art || Math.abs(v.betrag - z.betrag) > 0.004) continue;
-      const t = abstand(v.datum, z.datum);
-      if (t == null) continue;
-      // Gleich weit weg: die mit passendem Empfaenger gewinnt.
-      const wert = t - (v.empfaenger && nameIn(v.empfaenger, z) ? 0.5 : 0);
-      if (wert < bester) { bester = wert; treffer = v; }
-    }
-    if (treffer) vergeben.add(treffer.id);
-    const grund = treffer ? null : gehoertZumFolgemonat(z);
-    return {
-      ...z,
-      status: treffer ? ("erfasst" as const) : ("neu" as const),
-      kategorie: treffer?.kategorie ?? (z.empfaenger ? katJe.get(z.empfaenger.toLowerCase()) ?? null : null),
-      treffer: treffer ? { id: treffer.id, datum: treffer.datum, empfaenger: treffer.empfaenger } : null,
-      buchen_am: grund ? ersterDanach(z.datum) : null,
-      grund,
-    };
-  });
+  const umfeld = await umfeldFuer(konto, auszug.von < von ? auszug.von : von, auszug.bis > bis ? auszug.bis : bis);
+  const { zeilen: alle, vergeben } = ordneEin(auszug.zeilen, umfeld);
 
   // Im Ausschnitt ist, was die Bank in [von, bis] gebucht hat — und was ins
   // Haushaltsbuch dieses Zeitraums gehoert, obwohl die Bank es frueher gebucht
-  // hat (Buergergeld vom 30.10. fuer November).
+  // hat (Zahlung vom 30.10. fuer November).
   const drin = (d: string | null | undefined) => !!d && d >= von && d <= bis;
-  const zeilen = alle.filter((z) => drin(z.datum) || drin(z.buchen_am) || drin(z.treffer?.datum));
+  const zeilen = alle.filter((z: Eingeordnet) => drin(z.datum) || drin(z.buchen_am) || drin(z.treffer?.datum));
 
   // Handbuchungen im Ausschnitt ohne Gegenstueck im Auszug. Bargeld & Co.
   // stehen nie auf dem Kontoauszug — deshalb nur das gewaehlte Konto (und
   // Buchungen ohne Konto). Ohne gewaehltes Konto wird diese Liste nicht gebildet.
-  const kontoKlein = konto.toLowerCase();
-  const nurImBuch = !konto ? [] : vorhanden
-    .filter((v) => !v.import_ref && !vergeben.has(v.id) && v.datum >= von && v.datum <= bis &&
-      (!v.konto || v.konto.toLowerCase() === kontoKlein))
+  const nurImBuch = !konto ? [] : umfeld.vorhanden
+    .filter((v) => !v.import_ref && !vergeben.has(v.id) && drin(v.datum) && kontoLage(v.konto, konto) !== "anders")
     .sort((a, b) => a.datum.localeCompare(b.datum) || a.id - b.id)
     .map((v) => ({
       id: v.id, datum: v.datum, art: v.art, betrag: v.betrag, empfaenger: v.empfaenger, konto: v.konto,
       // Am Rand der Datei kann das Gegenstueck einfach ausserhalb liegen.
-      rand: v.datum <= plusTage(auszug.von, WECHSEL_TAGE) ? ("anfang" as const)
-        : v.datum >= plusTage(auszug.bis, -NAH_TAGE) ? ("ende" as const) : null,
+      rand: v.datum <= plusTage(auszug.von, WEIT_TAGE) ? ("anfang" as const)
+        : v.datum >= plusTage(auszug.bis, -5) ? ("ende" as const) : null,
     }));
 
   res.json({
@@ -1180,6 +1176,7 @@ router.post("/import/vorschau", async (req, res) => {
     spalten: auszug.spalten,
     uebersprungen: auszug.uebersprungen,
     nichtGebucht: auszug.nichtGebucht,
+    fremdwaehrung: auszug.fremdwaehrung,
     datei: { von: auszug.von, bis: auszug.bis, zeilen: auszug.zeilen.length },
     von, bis,
     zeilen,
@@ -1187,54 +1184,84 @@ router.post("/import/vorschau", async (req, res) => {
   });
 });
 
+/** Haelt fest, dass diese Buchung den Monat einer wiederkehrenden Einnahme erledigt. */
+async function einnahmeErledigen(z: Zuordnung | undefined, buchungId: number, datum: string): Promise<number> {
+  if (!z || !istMonat(z.periode)) return 0;
+  const id = Number(z.id);
+  if (!(await db.eine("SELECT 1 FROM einnahmen WHERE id = ?", id))) return 0;
+  await leerenLaufLoesen(id, z.periode);
+  if (await db.eine("SELECT 1 FROM einnahmen_laeufe WHERE einnahme_id = ? AND periode = ?", id, z.periode)) return 0;
+  await db.schreibe(
+    "INSERT INTO einnahmen_laeufe (einnahme_id, periode, buchung_id, datum) VALUES (?, ?, ?, ?)",
+    id, z.periode, buchungId, datum
+  );
+  return 1;
+}
+
 /**
- * Uebernimmt die gewaehlten Zeilen. `zuordnen` markiert von Hand erfasste
- * Buchungen mit dem Fingerabdruck ihrer Auszugszeile — dann gelten sie beim
+ * Uebernimmt die gewaehlten Zeilen. `zuordnen` markiert schon gebuchte
+ * Zahlungen mit dem Fingerabdruck ihrer Auszugszeile — dann gelten sie beim
  * naechsten Import desselben Zeitraums als erledigt statt erneut als Treffer.
  * `loeschen` entfernt Handbuchungen, die er in der Vorschau ausdruecklich als
  * falsch markiert hat — nur solche ohne Auszugsbezug.
  */
 router.post("/import", async (req, res) => {
   const b = req.body ?? {};
-  const konto = b.konto ? String(b.konto) : null;
+  const konto = text(b.konto);
   const zeilen: ImportZeile[] = Array.isArray(b.zeilen) ? b.zeilen : [];
-  const zuordnen: { buchung_id: number; ref: string; bank_datum?: string }[] =
+  const zuordnen: { buchung_id: number; ref: string; bank_datum?: string; betrag?: number; einnahme?: Zuordnung; ohne_regel?: boolean }[] =
     Array.isArray(b.zuordnen) ? b.zuordnen : [];
   const loeschen: number[] = Array.isArray(b.loeschen)
     ? b.loeschen.map(Number).filter((n: number) => Number.isInteger(n))
     : [];
-  const iso = (v: unknown) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
 
   const ergebnis = await db.transaktion(async () => {
-    let angelegt = 0, doppelt = 0, zugeordnet = 0, geloescht = 0, verschoben = 0;
+    let angelegt = 0, doppelt = 0, zugeordnet = 0, geloescht = 0, verschoben = 0, einnahmen = 0;
     for (const z of zeilen) {
-      const betrag = Number(z.betrag);
-      if (!z.ref || !iso(z.datum) || !Number.isFinite(betrag) || betrag <= 0) continue;
-      if (await db.eine("SELECT 1 FROM buchungen WHERE import_ref = ?", String(z.ref))) { doppelt++; continue; }
-      const am = iso(z.buchen_am) ? String(z.buchen_am) : String(z.datum);
-      if (am !== z.datum) verschoben++;
-      await db.schreibe(
-        `INSERT INTO buchungen (datum, art, betrag, kategorie, empfaenger, konto, notiz, created_at, import_ref, bank_datum)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        am, z.art === "eingang" ? "eingang" : "ausgang", betrag,
-        z.kategorie || null, z.empfaenger || null, konto, z.notiz || null, now(), String(z.ref), String(z.datum)
+      const ref = text(z.ref);
+      if (!ref) continue;
+      const betrag = geld(z.betrag);
+      const bankTag = datumPflicht(z.datum);
+      const am = datumOderNull(z.buchen_am) ?? bankTag;
+      const art = z.art === "eingang" ? "eingang" : "ausgang";
+      if (!z.trotzdem) {
+        const gleiche = await db.alle<{ art: string; konto: string | null }>("SELECT art, konto FROM buchungen WHERE import_ref = ?", ref);
+        if (gleiche.some((g) => g.art === art && kontoLage(g.konto, konto) !== "anders")) { doppelt++; continue; }
+      }
+      if (am !== bankTag) verschoben++;
+      const info = await db.schreibe(
+        `INSERT INTO buchungen (datum, art, betrag, kategorie, empfaenger, konto, notiz, created_at, import_ref, bank_datum, ohne_regel)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        am, art, betrag, text(z.kategorie), text(z.empfaenger), konto, text(z.notiz), now(), ref, bankTag, z.ohne_regel ? 1 : 0
       );
       angelegt++;
+      if (art === "eingang") einnahmen += await einnahmeErledigen(z.einnahme, info.id, am);
     }
     for (const t of zuordnen) {
-      if (!t.ref) continue;
-      const r = await db.schreibe(
-        "UPDATE buchungen SET import_ref = ?, bank_datum = ? WHERE id = ? AND import_ref IS NULL",
-        String(t.ref), iso(t.bank_datum) ? String(t.bank_datum) : null, Number(t.buchung_id)
+      const ref = text(t.ref);
+      const da = await db.eine<{ id: number; datum: string; art: string; betrag: number; regel: number }>(
+        `SELECT id, datum, art, betrag,
+                EXISTS (SELECT 1 FROM einnahmen_laeufe l WHERE l.buchung_id = buchungen.id)
+                  OR EXISTS (SELECT 1 FROM fixkosten_buchungen f WHERE f.buchung_id = buchungen.id) AS regel
+           FROM buchungen WHERE id = ? AND import_ref IS NULL`,
+        Number(t.buchung_id)
       );
-      zugeordnet += r.zeilen;
+      if (!ref || !da) continue;
+      // Die Regel kannte nur den erwarteten Betrag. Es gilt, was die Bank gebucht hat.
+      const wirklich = t.betrag == null ? da.betrag : geld(t.betrag);
+      await db.schreibe(
+        "UPDATE buchungen SET import_ref = ?, bank_datum = ?, betrag = ?, ohne_regel = ? WHERE id = ?",
+        ref, datumOderNull(t.bank_datum), da.regel && betragNah(da.betrag, wirklich) ? wirklich : da.betrag, t.ohne_regel ? 1 : 0, da.id
+      );
+      zugeordnet++;
+      if (da.art === "eingang") einnahmen += await einnahmeErledigen(t.einnahme, da.id, da.datum);
     }
     for (const id of loeschen) {
       const r = await db.schreibe("DELETE FROM buchungen WHERE id = ? AND import_ref IS NULL", id);
       if (r.zeilen) await db.schreibe("DELETE FROM fixkosten_buchungen WHERE buchung_id = ?", id);
       geloescht += r.zeilen;
     }
-    return { angelegt, doppelt, zugeordnet, geloescht, verschoben };
+    return { angelegt, doppelt, zugeordnet, geloescht, verschoben, einnahmen };
   });
   res.json(ergebnis);
 });
@@ -1244,28 +1271,30 @@ router.post("/import", async (req, res) => {
 /** Monatszeilen eines Jahres plus Jahressumme. */
 router.get("/jahr/:jahr", async (req, res) => {
   const jahr = Number(req.params.jahr);
-  if (!Number.isFinite(jahr)) return res.status(400).json({ error: "ungültiges Jahr" });
+  if (!Number.isInteger(jahr) || jahr < 0 || jahr > 9999) throw new EingabeFehler("Dieses Jahr gibt es nicht.");
   const rows = await db.alle<{ monat: string; eingang: number; ausgang: number }>(
     `SELECT substr(datum, 6, 2) AS monat,
             COALESCE(SUM(CASE WHEN art = 'eingang' THEN betrag END), 0) AS eingang,
             COALESCE(SUM(CASE WHEN art = 'ausgang' THEN betrag END), 0) AS ausgang
        FROM buchungen WHERE substr(datum, 1, 4) = ?
       GROUP BY monat ORDER BY monat`,
-    String(jahr)
+    String(jahr).padStart(4, "0")
   );
 
   const monate = Array.from({ length: 12 }, (_, i) => {
     const key = String(i + 1).padStart(2, "0");
     const t = rows.find((r) => r.monat === key);
-    return { monat: i + 1, eingang: t?.eingang ?? 0, ausgang: t?.ausgang ?? 0 };
+    return { monat: i + 1, eingang: aufCent(t?.eingang ?? 0), ausgang: aufCent(t?.ausgang ?? 0) };
   });
-  const eingang = monate.reduce((s, m) => s + m.eingang, 0);
-  const ausgang = monate.reduce((s, m) => s + m.ausgang, 0);
   const uebertrag = await db.eine<{ jahr: number; eingang: number; ausgang: number; notiz: string | null }>(
     "SELECT * FROM jahres_uebertrag WHERE jahr = ?", jahr
   );
+  // Der Altbestand gehoert zur Jahressumme, genau wie in der Uebersicht aller
+  // Jahre — sonst nennen zwei Tabellen auf einer Seite zwei Summen.
+  const eingang = aufCent(monate.reduce((s, m) => s + m.eingang, uebertrag?.eingang ?? 0));
+  const ausgang = aufCent(monate.reduce((s, m) => s + m.ausgang, uebertrag?.ausgang ?? 0));
 
-  res.json({ jahr, monate, eingang, ausgang, differenz: eingang - ausgang, uebertrag: uebertrag ?? null });
+  res.json({ jahr, monate, eingang, ausgang, differenz: aufCent(eingang - ausgang), uebertrag: uebertrag ?? null });
 });
 
 /** Alle Jahre im Überblick — echte Buchungen und Altbestand zusammengeführt. */
@@ -1289,18 +1318,19 @@ router.get("/jahre", async (_req, res) => {
     else map.set(e.jahr, { ...e, historisch: false });
   }
   const jahre = [...map.values()]
-    .map((j) => ({ ...j, differenz: j.eingang - j.ausgang }))
+    .map((j) => ({ ...j, eingang: aufCent(j.eingang), ausgang: aufCent(j.ausgang), differenz: aufCent(j.eingang - j.ausgang) }))
     .sort((a, b) => b.jahr - a.jahr);
   res.json(jahre);
 });
 
 router.put("/jahre/:jahr", async (req, res) => {
   const jahr = Number(req.params.jahr);
+  if (!Number.isInteger(jahr) || !istMonat(`${jahr}-01`)) throw new EingabeFehler("Bitte das Jahr vierstellig angeben.");
   const b = req.body ?? {};
   await db.schreibe(
     `INSERT INTO jahres_uebertrag (jahr, eingang, ausgang, notiz) VALUES (?, ?, ?, ?)
      ON CONFLICT(jahr) DO UPDATE SET eingang = excluded.eingang, ausgang = excluded.ausgang, notiz = excluded.notiz`,
-    jahr, Number(b.eingang) || 0, Number(b.ausgang) || 0, b.notiz || null
+    jahr, geld(b.eingang ?? 0, true), geld(b.ausgang ?? 0, true), text(b.notiz)
   );
   res.json({ ok: true });
 });
@@ -1313,8 +1343,24 @@ router.get("/schulden", async (_req, res) => {
             COALESCE((SELECT SUM(betrag) FROM schulden_zahlungen z WHERE z.schuld_id = s.id), 0) AS bezahlt
        FROM schulden s ORDER BY s.erledigt, s.person`
   );
-  res.json(rows.map((r) => ({ ...r, offen: Math.max(0, r.gesamt - r.bezahlt) })));
+  res.json(rows.map((r) => ({
+    ...r, gesamt: aufCent(r.gesamt), bezahlt: aufCent(r.bezahlt), offen: aufCent(Math.max(0, r.gesamt - r.bezahlt)),
+  })));
 });
+
+/** Wie viel steht aus, und bei wie vielen? Wer alles zurueckgezahlt hat, zaehlt nicht mehr mit. */
+async function offeneAussenstaende(): Promise<{ summe: number; anzahl: number }> {
+  const offen = (await db.alle<{ gesamt: number; bezahlt: number }>(
+    `SELECT s.gesamt, COALESCE((SELECT SUM(betrag) FROM schulden_zahlungen z WHERE z.schuld_id = s.id), 0) AS bezahlt
+       FROM schulden s WHERE s.erledigt = 0`
+  )).map((r) => aufCent(r.gesamt - r.bezahlt)).filter((n) => n > 0);
+  return { summe: aufCent(offen.reduce((s, n) => s + n, 0)), anzahl: offen.length };
+}
+
+/** Eine Zahlung ohne ihren Aussenstand waere nirgends zu sehen. */
+async function schuldPflicht(id: Wert): Promise<void> {
+  if (!(await db.eine("SELECT 1 FROM schulden WHERE id=?", id))) throw nichtGefunden("Diesen Eintrag");
+}
 
 /**
  * Zieht `schulden.gesamt` auf die Summe der Posten nach. Immer nach jeder
@@ -1333,20 +1379,20 @@ async function summeNachziehen(schuldId: Wert): Promise<void> {
 router.post("/schulden", async (req, res) => {
   const b = req.body ?? {};
   const person = String(b.person ?? "").trim();
-  if (!person) return res.status(400).json({ error: "Name fehlt" });
-  const gesamt = Number(b.gesamt);
-  if (!Number.isFinite(gesamt) || gesamt < 0) return res.status(400).json({ error: "ungültiger Betrag" });
+  if (!person) throw new EingabeFehler("Bitte einen Namen angeben.");
+  const gesamt = geld(b.gesamt, true);
+  const datum = datumOderNull(b.datum) ?? heuteLokal();
   // Der Anfangsbetrag ist selbst schon ein Posten — sonst faengt der Verlauf
   // eines frisch angelegten Eintrags mit einer Luecke an.
   const id = await db.transaktion(async () => {
     const info = await db.schreibe(
       "INSERT INTO schulden (person, gesamt, notiz, created_at) VALUES (?, ?, ?, ?)",
-      person, gesamt, b.notiz || null, now()
+      person, gesamt, text(b.notiz), now()
     );
     if (gesamt > 0) {
       await db.schreibe(
         "INSERT INTO schulden_posten (schuld_id, datum, betrag, notiz) VALUES (?, ?, ?, ?)",
-        info.id, String(b.datum || heuteLokal()), gesamt, b.notiz || null
+        info.id, datum, gesamt, text(b.notiz)
       );
     }
     return info.id;
@@ -1357,13 +1403,14 @@ router.post("/schulden", async (req, res) => {
 router.put("/schulden/:id", async (req, res) => {
   const b = req.body ?? {};
   const person = String(b.person ?? "").trim();
-  if (!person) return res.status(400).json({ error: "Name fehlt" });
+  if (!person) throw new EingabeFehler("Bitte einen Namen angeben.");
   // `gesamt` wird bewusst NICHT uebernommen: die Summe ergibt sich aus den
   // Posten. Wer sie aendern will, aendert einen Posten.
-  await db.schreibe(
+  const info = await db.schreibe(
     "UPDATE schulden SET person=?, notiz=?, erledigt=? WHERE id=?",
-    person, b.notiz || null, b.erledigt ? 1 : 0, req.params.id
+    person, text(b.notiz), b.erledigt ? 1 : 0, req.params.id
   );
+  if (!info.zeilen) throw nichtGefunden("Diesen Eintrag");
   res.json({ ok: true });
 });
 
@@ -1390,12 +1437,13 @@ router.get("/schulden/:id/posten", async (req, res) => {
 
 router.post("/schulden/:id/posten", async (req, res) => {
   const b = req.body ?? {};
-  const betrag = Number(b.betrag);
-  if (!Number.isFinite(betrag) || betrag <= 0) return res.status(400).json({ error: "ungültiger Betrag" });
+  const betrag = geld(b.betrag);
+  const datum = datumOderNull(b.datum) ?? heuteLokal();
   const id = await db.transaktion(async () => {
+    await schuldPflicht(req.params.id);
     const info = await db.schreibe(
       "INSERT INTO schulden_posten (schuld_id, datum, betrag, notiz) VALUES (?, ?, ?, ?)",
-      req.params.id, b.datum || heuteLokal(), betrag, b.notiz || null
+      req.params.id, datum, betrag, text(b.notiz)
     );
     await summeNachziehen(req.params.id);
     return info.id;
@@ -1405,8 +1453,8 @@ router.post("/schulden/:id/posten", async (req, res) => {
 
 router.put("/posten/:id", async (req, res) => {
   const b = req.body ?? {};
-  const betrag = Number(b.betrag);
-  if (!Number.isFinite(betrag) || betrag <= 0) return res.status(400).json({ error: "ungültiger Betrag" });
+  const betrag = geld(b.betrag);
+  const datum = datumOderNull(b.datum) ?? heuteLokal();
   const treffer = await db.transaktion(async () => {
     const zeile = await db.eine<{ schuld_id: number }>(
       "SELECT schuld_id FROM schulden_posten WHERE id=?", req.params.id
@@ -1414,12 +1462,12 @@ router.put("/posten/:id", async (req, res) => {
     if (!zeile) return false;
     await db.schreibe(
       "UPDATE schulden_posten SET datum=?, betrag=?, notiz=? WHERE id=?",
-      b.datum || heuteLokal(), betrag, b.notiz || null, req.params.id
+      datum, betrag, text(b.notiz), req.params.id
     );
     await summeNachziehen(zeile.schuld_id);
     return true;
   });
-  if (!treffer) return res.status(404).json({ error: "nicht gefunden" });
+  if (!treffer) throw nichtGefunden("Diesen Eintrag");
   res.json({ ok: true });
 });
 
@@ -1445,24 +1493,28 @@ router.get("/schulden/:id/zahlungen", async (req, res) => {
 
 router.post("/schulden/:id/zahlungen", async (req, res) => {
   const b = req.body ?? {};
-  const betrag = Number(b.betrag);
-  if (!Number.isFinite(betrag) || betrag <= 0) return res.status(400).json({ error: "ungültiger Betrag" });
-  const info = await db.schreibe(
-    "INSERT INTO schulden_zahlungen (schuld_id, datum, betrag, notiz) VALUES (?, ?, ?, ?)",
-    req.params.id, b.datum || heuteLokal(), betrag, b.notiz || null
-  );
-  res.json({ id: info.id });
+  const betrag = geld(b.betrag);
+  const datum = datumOderNull(b.datum) ?? heuteLokal();
+  const id = await db.transaktion(async () => {
+    await schuldPflicht(req.params.id);
+    const info = await db.schreibe(
+      "INSERT INTO schulden_zahlungen (schuld_id, datum, betrag, notiz) VALUES (?, ?, ?, ?)",
+      req.params.id, datum, betrag, text(b.notiz)
+    );
+    return info.id;
+  });
+  res.json({ id });
 });
 
 router.put("/zahlungen/:id", async (req, res) => {
   const b = req.body ?? {};
-  const betrag = Number(b.betrag);
-  if (!Number.isFinite(betrag) || betrag <= 0) return res.status(400).json({ error: "ungültiger Betrag" });
+  const betrag = geld(b.betrag);
+  const datum = datumOderNull(b.datum) ?? heuteLokal();
   const info = await db.schreibe(
     "UPDATE schulden_zahlungen SET datum=?, betrag=?, notiz=? WHERE id=?",
-    b.datum || heuteLokal(), betrag, b.notiz || null, req.params.id
+    datum, betrag, text(b.notiz), req.params.id
   );
-  if (!info.zeilen) return res.status(404).json({ error: "nicht gefunden" });
+  if (!info.zeilen) throw nichtGefunden("Diesen Eintrag");
   res.json({ ok: true });
 });
 
@@ -1490,7 +1542,10 @@ async function termine(von: string, bis: string): Promise<Termin[]> {
     const info = vertragsInfo(p);
     if (!info) continue;
     if (info.status === "ausgelaufen") continue; // nichts mehr zu tun
-    if (info.kuendbarBis < von || info.kuendbarBis > bis) continue;
+    if (info.kuendbarBis > bis) continue;
+    // Eine verpasste Frist bleibt stehen, solange der Vertrag noch laeuft:
+    // Danach fragt niemand mehr, vorher laesst sich vielleicht noch etwas retten.
+    if (info.kuendbarBis < von && info.status !== "verpasst") continue;
     ergebnis.push({
       id: `haushalt:frist:${p.id}`,
       datum: info.kuendbarBis,
@@ -1603,10 +1658,10 @@ async function profil(von: string, bis: string): Promise<ProfilBeitrag> {
   );
   const fixProMonat = fix.reduce((s, r) => s + monatsAnteil(r.betrag, r.intervall), 0);
   const einnahmen = await einnahmenProMonat();
-  const uebrig = einnahmen - fixProMonat;
+  const uebrig = aufCent(einnahmen - fixProMonat);
 
   const jahr = heuteLokal().slice(0, 4);
-  const saldo = (await db.eine<{ ein: number; aus: number; n: number }>(
+  const jahresSaldo = (await db.eine<{ ein: number; aus: number; n: number }>(
     `SELECT COALESCE(SUM(CASE WHEN art = 'eingang' THEN betrag END), 0) AS ein,
             COALESCE(SUM(CASE WHEN art = 'ausgang' THEN betrag END), 0) AS aus,
             COUNT(*) AS n
@@ -1614,12 +1669,9 @@ async function profil(von: string, bis: string): Promise<ProfilBeitrag> {
     jahr
   ))!;
 
-  const offen = (await db.eine<{ summe: number; n: number }>(
-    `SELECT COALESCE(SUM(MAX(0, s.gesamt - COALESCE(
-              (SELECT SUM(betrag) FROM schulden_zahlungen z WHERE z.schuld_id = s.id), 0))), 0) AS summe,
-            COUNT(*) AS n
-       FROM schulden s WHERE s.erledigt = 0`
-  ))!;
+  const saldo = aufCent(jahresSaldo.ein - jahresSaldo.aus);
+
+  const offen = await offeneAussenstaende();
 
   const letzte = await db.alle<{
     id: number; datum: string; art: string; betrag: number;
@@ -1640,18 +1692,18 @@ async function profil(von: string, bis: string): Promise<ProfilBeitrag> {
     },
     {
       id: "haushalt:saldo",
-      wert: euro(saldo.ein - saldo.aus),
+      wert: euro(saldo),
       label: `Saldo ${jahr}`,
-      hinweis: `${saldo.n} Buchungen`,
-      ton: saldo.ein - saldo.aus < 0 ? "schlecht" : "gut",
+      hinweis: `${jahresSaldo.n} Buchungen`,
+      ton: saldo < 0 ? "schlecht" : "gut",
     },
   ];
-  if (offen.n > 0) {
+  if (offen.anzahl > 0) {
     zahlen.push({
       id: "haushalt:aussenstaende",
       wert: euro(offen.summe),
       label: "Außenstände",
-      hinweis: `bei ${offen.n} ${offen.n === 1 ? "Person" : "Personen"}`,
+      hinweis: `bei ${offen.anzahl} ${offen.anzahl === 1 ? "Person" : "Personen"}`,
       ton: "achtung",
     });
   }

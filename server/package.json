@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
-    "passwort-neu": "tsx src/scripts/passwortNeu.ts"
+    "passwort-neu": "tsx src/scripts/passwortNeu.ts",
+    "test": "tsx --tsconfig ../web/tsconfig.json --test \"test/**/*.test.ts\""
   },
   "dependencies": {
     "cors": "^2.8.5",

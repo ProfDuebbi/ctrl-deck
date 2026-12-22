@@ -10,8 +10,10 @@
  * Erklaerung, aber nie die Funktion.
  */
 
+import { flushSync } from "react-dom";
+
 type MitUebergang = Document & {
-  startViewTransition?: (cb: () => void) => { finished: Promise<void> };
+  startViewTransition?: (cb: () => void) => { ready: Promise<void>; finished: Promise<void> };
 };
 
 /** Will der Mensch ueberhaupt Bewegung sehen? */
@@ -22,9 +24,13 @@ function bewegungErwuenscht(): boolean {
 /**
  * Fuehrt `aendern` so aus, dass der Browser den Weg dorthin zeigen kann.
  *
- * WICHTIG: `aendern` muss den Zustand SYNCHRON setzen. React 18 rendert
- * Zustandsaenderungen aus einem Callback heraus gebuendelt — das passt, weil
- * die API genau auf diesen Moment wartet.
+ * WICHTIG: `aendern` muss den Zustand SYNCHRON setzen. `flushSync` zeichnet
+ * ihn dann noch im selben Zug — React wuerde ihn sonst erst danach zeichnen,
+ * und der Browser faende den neuen Stand nur zufaellig vor.
+ *
+ * Bewegt wird nur, was einen `viewTransitionName` traegt. Die Seite selbst ist
+ * in theme.css ausgenommen: Ihre Ueberblendung legte eine Viertelsekunde lang
+ * ein Standbild ueber alles, und jeder Klick darauf ging verloren.
  */
 export function mitUebergang(aendern: () => void): void {
   const doc = document as MitUebergang;
@@ -32,7 +38,11 @@ export function mitUebergang(aendern: () => void): void {
     aendern();
     return;
   }
-  doc.startViewTransition(aendern);
+  const lauf = doc.startViewTransition(() => flushSync(aendern));
+  // Beginnt der naechste Wechsel, bevor dieser fertig ist, bricht der Browser
+  // ihn ab und meldet das als Fehler. Es ist keiner: Der Zustand steht laengst.
+  lauf.ready.catch(() => {});
+  lauf.finished.catch(() => {});
 }
 
 /**

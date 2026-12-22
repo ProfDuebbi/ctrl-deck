@@ -3,6 +3,7 @@ import { api, type Me } from "./api";
 import { Avatar } from "./Avatar";
 import { BildEditor } from "./BildEditor";
 import { useKopf } from "./kopf";
+import { useMeldung } from "./ui";
 import { Icon, type IconName } from "./Icon";
 import { dashboardModules } from "./modules";
 import {
@@ -176,12 +177,11 @@ export function Profil({
   const [bearbeitet, setBearbeitet] = useState(false);
   const [fehler, setFehler] = useState<string | null>(null);
   const [laeuft, setLaeuft] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, melde] = useMeldung();
   const [zuschnitt, setZuschnitt] = useState<File | null>(null);
   const [stat, setStat] = useState<Statistik | null>(null);
   const dateiFeld = useRef<HTMLInputElement>(null);
 
-  const melde = (t: string) => { setToast(t); setTimeout(() => setToast(null), 3500); };
 
   useEffect(() => { setName(me.name); }, [me.name]);
 
@@ -193,7 +193,8 @@ export function Profil({
    * Faellt sie aus, bleibt der Kopf trotzdem stehen und bedienbar — Name und
    * Bild haengen nicht an der Statistik.
    */
-  useEffect(() => { ladeStatistik().then(setStat).catch(() => setStat(null)); }, []);
+  const [ohneStatistik, setOhneStatistik] = useState(false);
+  useEffect(() => { ladeStatistik().then(setStat).catch(() => setOhneStatistik(true)); }, []);
 
   async function nameSpeichern() {
     setLaeuft(true);
@@ -340,6 +341,10 @@ export function Profil({
       </section>
 
       {fehler && <div className="form-error" role="alert"><Icon name="warnung" /> {fehler}</div>}
+
+      {ohneStatistik && (
+        <p className="pk-fussnote warnung"><Icon name="warnung" /> Die Auswertung ließ sich nicht laden.</p>
+      )}
 
       {stat && (
         <>

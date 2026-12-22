@@ -10,6 +10,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { App } from "./core/App";
+import { Fehlergrenze } from "./core/Fehlergrenze";
 import { ConfirmProvider } from "./core/ui";
 import { Tuer } from "./core/Tuer";
 import { ReminderWatcher } from "./modules/aufgaben/ReminderWatcher";
@@ -38,11 +39,16 @@ import "./haut/haut";
 // sonst im Hintergrund gegen einen verschlossenen Server pollen wuerde.
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <ConfirmProvider>
-      <Tuer>
-        <App />
-        <ReminderWatcher />
-      </Tuer>
-    </ConfirmProvider>
+    {/* Das letzte Netz. Module und Kacheln haben ihr eigenes in App. */}
+    <Fehlergrenze form="alles">
+      <ConfirmProvider>
+        <Tuer>
+          <App />
+          <Fehlergrenze form="rand" name="Die Erinnerung an fällige Aufgaben">
+            <ReminderWatcher />
+          </Fehlergrenze>
+        </Tuer>
+      </ConfirmProvider>
+    </Fehlergrenze>
   </React.StrictMode>
 );

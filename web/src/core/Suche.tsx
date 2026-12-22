@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
+import { fehlerSatz } from "./aktion";
 import { Icon, type IconName } from "./Icon";
+import { useDialog } from "./ui";
 import type { DashboardModule } from "./modules";
 
 /**
@@ -44,22 +46,28 @@ export function Suche({
   const [antwort, setAntwort] = useState<Antwort | null>(null);
   const [laeuft, setLaeuft] = useState(false);
   const [wahl, setWahl] = useState(0);
-  const feld = useRef<HTMLInputElement>(null);
-
-  useEffect(() => { feld.current?.focus(); }, []);
+  const [fehler, setFehler] = useState<string | null>(null);
+  const fenster = useRef<HTMLDivElement>(null);
+  // Fokus, Escape und Tab wie bei jedem anderen Dialog. Das Suchfeld ist das
+  // erste Element darin und bekommt den Fokus deshalb von selbst.
+  useDialog(fenster, onClose);
 
   // Erst suchen, wenn jemand kurz aufhört zu tippen.
   useEffect(() => {
     const q = begriff.trim();
+    setFehler(null);
     if (q.length < 2) { setAntwort(null); setLaeuft(false); return; }
     setLaeuft(true);
+    // Antworten kommen nicht immer in der Reihenfolge der Fragen zurueck. Nur
+    // die zum aktuellen Begriff zaehlt.
+    let aktuell = true;
     const t = setTimeout(() => {
       api<Antwort>(`/suche?q=${encodeURIComponent(q)}`)
-        .then((a) => { setAntwort(a); setWahl(0); })
-        .catch(() => setAntwort(null))
-        .finally(() => setLaeuft(false));
+        .then((a) => { if (aktuell) { setAntwort(a); setWahl(0); } })
+        .catch((e) => { if (aktuell) { setAntwort(null); setFehler(e instanceof TypeError ? e.message : fehlerSatz(e)); } })
+        .finally(() => { if (aktuell) setLaeuft(false); });
     }, 220);
-    return () => clearTimeout(t);
+    return () => { aktuell = false; clearTimeout(t); };
   }, [begriff]);
 
   const treffer = antwort?.treffer ?? [];
@@ -75,7 +83,6 @@ export function Suche({
   }
 
   function taste(e: React.KeyboardEvent) {
-    if (e.key === "Escape") { e.preventDefault(); onClose(); return; }
     if (treffer.length === 0) return;
     if (e.key === "ArrowDown") { e.preventDefault(); setWahl((w) => (w + 1) % treffer.length); }
     else if (e.key === "ArrowUp") { e.preventDefault(); setWahl((w) => (w - 1 + treffer.length) % treffer.length); }
@@ -86,6 +93,8 @@ export function Suche({
     <div className="suche-hintergrund" onMouseDown={onClose} role="presentation">
       <div
         className="suche-fenster"
+        ref={fenster}
+        tabIndex={-1}
         onMouseDown={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
@@ -94,7 +103,6 @@ export function Suche({
         <div className="suche-feld">
           <Icon name="suchen" />
           <input
-            ref={feld}
             value={begriff}
             onChange={(e) => setBegriff(e.target.value)}
             onKeyDown={taste}
@@ -112,6 +120,9 @@ export function Suche({
           {begriff.trim().length >= 2 && laeuft && <p className="suche-hinweis">sucht…</p>}
           {!laeuft && antwort && treffer.length === 0 && (
             <p className="suche-hinweis">Nichts gefunden für „{antwort.begriff}".</p>
+          )}
+          {!laeuft && fehler && (
+            <p className="suche-hinweis warn" role="alert"><Icon name="warnung" /> {fehler}</p>
           )}
           {antwort && antwort.fehler.length > 0 && (
             <p className="suche-hinweis warn">

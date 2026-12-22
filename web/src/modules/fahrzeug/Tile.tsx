@@ -10,7 +10,7 @@ export function Tile() {
   if (d.anzahl === 0) return <div className="tile-note">Noch kein Fahrzeug erfasst.</div>;
 
   return (
-    <div className="tile-body">
+    <div className="tile-stats">
       <div className="tile-stat">
         <span className={`tile-num ${d.dringend > 0 ? "warn" : ""}`}>{d.anzahl}</span>
         <span className="tile-lbl">{d.anzahl === 1 ? "Fahrzeug" : "Fahrzeuge"}</span>

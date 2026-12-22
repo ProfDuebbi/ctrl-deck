@@ -1,21 +1,22 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  zs, fmtNum, daysBetween, euro, tageSeit, rechneAbrechnung,
+  zs, fmtNum, abschnitte, schnittJeTag, euro, tageSeit, rechneAbrechnung,
   type Meter, type Reading, type Accent,
 } from "./api";
 import { useConfirm, Modal } from "../../core/ui";
+import { useAktion } from "../../core/aktion";
+import { heuteLokal, leseZahl } from "../../core/eingabe";
 import { Icon } from "../../core/Icon";
 
 const ACCENTS: Accent[] = ["blue", "pink", "violet"];
-const todayISO = () => new Date().toISOString().slice(0, 10);
-const emptyReading = () => ({ datum: todayISO(), stand: "", notiz: "" });
+const emptyReading = () => ({ datum: heuteLokal(), stand: "", notiz: "" });
 
-/** "0,32" -> 0.32; leer -> null. Tariffelder duerfen leer bleiben. */
-function parseKomma(s: string): number | null {
-  const t = s.trim().replace(",", ".");
-  if (!t) return null;
-  const n = Number(t);
-  return Number.isFinite(n) && n >= 0 ? n : null;
+/** "0,32" -> 0.32; leer -> null, denn Tariffelder duerfen leer bleiben. Unlesbares ist ein Fehler. */
+function leseTarif(text: string, feld: string): number | null {
+  if (!text.trim()) return null;
+  const n = leseZahl(text);
+  if (!(n >= 0)) throw new Error(`${feld}: „${text.trim()}“ ist kein Betrag. Bitte so schreiben: 0,32`);
+  return n;
 }
 
 /** Formularzustand des Zaehler-Modals — Tarife als Text, damit "0,32" tippbar bleibt. */
@@ -51,6 +52,7 @@ export function View() {
     setToast(m);
     setTimeout(() => setToast(null), 3200);
   };
+  const { laeuft, ausfuehren } = useAktion(flash);
 
   const loadMeters = () =>
     zs.meters().then((ms) => {
@@ -74,28 +76,19 @@ export function View() {
   // --- Statistik (aus aufsteigend sortierten Ablesungen) -------------------
   const stats = useMemo(() => {
     if (readings.length === 0) return null;
-    const first = readings[0];
-    const last = readings[readings.length - 1];
-    const prev = readings[readings.length - 2] ?? null;
-    const sinceLast = prev
-      ? { delta: last.stand - prev.stand, days: daysBetween(prev.datum, last.datum) }
-      : null;
-    const totalDays = daysBetween(first.datum, last.datum);
-    const totalDelta = last.stand - first.stand;
-    const avgPerDay = readings.length >= 2 ? totalDelta / totalDays : null;
-    return { first, last, sinceLast, totalDays, totalDelta, avgPerDay };
+    const teile = abschnitte(readings);
+    return {
+      last: readings[readings.length - 1],
+      sinceLast: teile[teile.length - 1] ?? null,
+      avgPerDay: schnittJeTag(readings),
+      getauscht: teile.some((t) => t.verbrauch === null),
+    };
   }, [readings]);
 
   // Ablesungen mit Verbrauch zur Vorablesung, neueste zuerst
   const rowsDesc = useMemo(() => {
-    return readings
-      .map((r, i) => {
-        const prev = i > 0 ? readings[i - 1] : null;
-        const delta = prev ? r.stand - prev.stand : null;
-        const days = prev ? daysBetween(prev.datum, r.datum) : null;
-        return { r, delta, days, perDay: delta != null && days ? delta / days : null };
-      })
-      .reverse();
+    const teile = abschnitte(readings);
+    return readings.map((r, i) => ({ r, teil: i > 0 ? teile[i - 1] : null })).reverse();
   }, [readings]);
 
   const unit = active?.einheit ?? "";
@@ -107,8 +100,9 @@ export function View() {
    */
   const kosten = useMemo(() => {
     if (!active || active.preis == null || !stats) return null;
-    const zeitraum = stats.sinceLast
-      ? rechneAbrechnung(active, stats.sinceLast.delta, stats.sinceLast.days)
+    const letzter = stats.sinceLast;
+    const zeitraum = letzter && letzter.verbrauch !== null
+      ? rechneAbrechnung(active, letzter.verbrauch, letzter.tage)
       : null;
     const jahr =
       stats.avgPerDay != null ? rechneAbrechnung(active, stats.avgPerDay * 365, 365) : null;
@@ -116,32 +110,38 @@ export function View() {
   }, [active, stats]);
 
   // --- Ablesung speichern --------------------------------------------------
+  const leereAblesung = () => { setEditId(null); setForm(emptyReading()); };
+
   async function submitReading(e: React.FormEvent) {
     e.preventDefault();
     if (activeId == null) return;
     if (!form.datum) return flash("Bitte ein Datum angeben.");
-    if (form.stand.trim() === "" || !Number.isFinite(Number(form.stand.replace(",", "."))))
-      return flash("Bitte einen gültigen Zählerstand angeben.");
-    const payload = { datum: form.datum, stand: Number(form.stand.replace(",", ".")), notiz: form.notiz };
-    if (editId != null) await zs.updateReading(editId, payload);
-    else await zs.addReading(activeId, payload);
-    setForm(emptyReading());
-    setEditId(null);
-    await reloadReadings();
-    flash(editId != null ? "Ablesung aktualisiert." : "Ablesung gespeichert.");
+    const stand = leseZahl(form.stand);
+    if (!(stand >= 0)) return flash("Bitte einen gültigen Zählerstand angeben.");
+    const payload = { datum: form.datum, stand, notiz: form.notiz };
+    await ausfuehren(async () => {
+      if (editId != null) await zs.updateReading(editId, payload);
+      else await zs.addReading(activeId, payload);
+      leereAblesung();
+      await reloadReadings();
+      flash(`Ablesung ${editId != null ? "aktualisiert" : "gespeichert"}: ${fmtNum(stand)} ${unit}.`);
+    });
   }
 
   function editReading(r: Reading) {
     setEditId(r.id);
-    setForm({ datum: r.datum, stand: String(r.stand), notiz: r.notiz ?? "" });
+    setForm({ datum: r.datum, stand: alsText(r.stand), notiz: r.notiz ?? "" });
   }
 
   async function delReading(id: number) {
     const ok = await confirm({ title: "Ablesung löschen", message: "Diese Ablesung wirklich löschen?", confirmLabel: "Löschen", danger: true });
     if (!ok) return;
-    await zs.deleteReading(id);
-    await reloadReadings();
-    flash("Ablesung gelöscht.");
+    await ausfuehren(async () => {
+      await zs.deleteReading(id);
+      if (editId === id) leereAblesung();
+      await reloadReadings();
+      flash("Ablesung gelöscht.");
+    });
   }
 
   // --- Zähler verwalten ----------------------------------------------------
@@ -157,19 +157,21 @@ export function View() {
   async function saveMeter() {
     if (!meterModal) return;
     if (!meterModal.name.trim()) return flash("Bitte einen Namen angeben.");
-    const payload = {
-      name: meterModal.name, einheit: meterModal.einheit, accent: meterModal.accent,
-      preis: parseKomma(meterModal.preis),
-      grundpreis: parseKomma(meterModal.grundpreis),
-      abschlag: parseKomma(meterModal.abschlag),
-    };
-    let newId: number | null = null;
-    if (meterModal.id != null) await zs.updateMeter(meterModal.id, payload);
-    else newId = (await zs.addMeter(payload)).id;
-    setMeterModal(null);
-    await loadMeters();
-    if (newId != null) setActiveId(newId);
-    flash(meterModal.id != null ? "Zähler aktualisiert." : "Zähler angelegt.");
+    await ausfuehren(async () => {
+      const payload = {
+        name: meterModal.name, einheit: meterModal.einheit, accent: meterModal.accent,
+        preis: leseTarif(meterModal.preis, "Preis"),
+        grundpreis: leseTarif(meterModal.grundpreis, "Grundpreis"),
+        abschlag: leseTarif(meterModal.abschlag, "Abschlag"),
+      };
+      let newId: number | null = null;
+      if (meterModal.id != null) await zs.updateMeter(meterModal.id, payload);
+      else newId = (await zs.addMeter(payload)).id;
+      setMeterModal(null);
+      await loadMeters();
+      if (newId != null) setActiveId(newId);
+      flash(meterModal.id != null ? "Zähler aktualisiert." : "Zähler angelegt.");
+    });
   }
   async function deleteMeter(m: Meter) {
     const ok = await confirm({
@@ -179,9 +181,11 @@ export function View() {
       danger: true,
     });
     if (!ok) return;
-    await zs.deleteMeter(m.id);
-    await loadMeters();
-    flash("Zähler gelöscht.");
+    await ausfuehren(async () => {
+      await zs.deleteMeter(m.id);
+      await loadMeters();
+      flash("Zähler gelöscht.");
+    });
   }
 
   return (
@@ -223,15 +227,17 @@ export function View() {
               </div>
               {stats.sinceLast && (
                 <div className="kpi">
-                  <span className="kpi-num">{fmtNum(stats.sinceLast.delta)} {unit}</span>
-                  <span className="kpi-lbl">seit letzter Ablesung ({stats.sinceLast.days} Tage)</span>
+                  <span className="kpi-num">
+                    {stats.sinceLast.verbrauch !== null ? `${fmtNum(stats.sinceLast.verbrauch)} ${unit}` : "Zählertausch"}
+                  </span>
+                  <span className="kpi-lbl">seit letzter Ablesung ({stats.sinceLast.tage} Tage)</span>
                 </div>
               )}
               {stats.avgPerDay != null && (
                 <>
                   <div className="kpi">
                     <span className="kpi-num">{fmtNum(stats.avgPerDay)} {unit}</span>
-                    <span className="kpi-lbl">Ø pro Tag</span>
+                    <span className="kpi-lbl">Ø pro Tag{stats.getauscht ? ", ohne Zählertausch" : ""}</span>
                   </div>
                   <div className="kpi">
                     <span className="kpi-num">{fmtNum(stats.avgPerDay * 30)} {unit}</span>
@@ -285,7 +291,9 @@ export function View() {
                 </div>
               ) : (
                 <p className="empty">
-                  Sobald eine zweite Ablesung da ist, steht hier, was der Verbrauch gekostet hat.
+                  {stats?.sinceLast
+                    ? "Der letzte Stand liegt unter dem davor, der Zähler wurde also getauscht. Mit der nächsten Ablesung steht hier wieder, was der Verbrauch gekostet hat."
+                    : "Sobald eine zweite Ablesung da ist, steht hier, was der Verbrauch gekostet hat."}
                 </p>
               )}
 
@@ -333,9 +341,9 @@ export function View() {
               onChange={(e) => setForm({ ...form, stand: e.target.value })}
             />
             <input className="wide" placeholder="Notiz (optional)" value={form.notiz} onChange={(e) => setForm({ ...form, notiz: e.target.value })} />
-            <button className="btn" type="submit">{editId != null ? "Speichern" : <><Icon name="plus" /> Ablesung</>}</button>
+            <button className="btn" type="submit" disabled={laeuft}>{editId != null ? "Speichern" : <><Icon name="plus" /> Ablesung</>}</button>
             {editId != null && (
-              <button type="button" className="btn ghost" onClick={() => { setEditId(null); setForm(emptyReading()); }}>Abbrechen</button>
+              <button type="button" className="btn ghost" onClick={leereAblesung}>Abbrechen</button>
             )}
           </form>
 
@@ -346,12 +354,16 @@ export function View() {
                 <tr><th>Datum</th><th>Stand</th><th>Verbrauch</th><th>Ø / Tag</th><th>Notiz</th><th></th></tr>
               </thead>
               <tbody>
-                {rowsDesc.map(({ r, delta, days, perDay }) => (
+                {rowsDesc.map(({ r, teil }) => (
                   <tr key={r.id}>
                     <td>{r.datum}</td>
                     <td>{fmtNum(r.stand)} {unit}</td>
-                    <td>{delta != null ? `${delta >= 0 ? "+" : ""}${fmtNum(delta)} ${unit}${days ? ` · ${days} T` : ""}` : "–"}</td>
-                    <td>{perDay != null ? `${fmtNum(perDay)} ${unit}` : "–"}</td>
+                    <td>
+                      {teil === null ? "–"
+                        : teil.verbrauch === null ? "Zählertausch"
+                        : `+${fmtNum(teil.verbrauch)} ${unit} · ${teil.tage} T`}
+                    </td>
+                    <td>{teil && teil.verbrauch !== null ? `${fmtNum(teil.verbrauch / teil.tage)} ${unit}` : "–"}</td>
                     <td className="cell-note">{r.notiz}</td>
                     <td className="cell-actions">
                       <button className="icon-btn" title="Bearbeiten" onClick={() => editReading(r)}><Icon name="bearbeiten" /></button>
@@ -420,7 +432,7 @@ export function View() {
           </div>
           <div className="modal-actions">
             <button className="btn ghost" onClick={() => setMeterModal(null)}>Abbrechen</button>
-            <button className="btn" onClick={saveMeter}>{meterModal.id != null ? "Speichern" : "Anlegen"}</button>
+            <button className="btn" onClick={saveMeter} disabled={laeuft}>{meterModal.id != null ? "Speichern" : "Anlegen"}</button>
           </div>
         </Modal>
       )}

@@ -619,10 +619,22 @@ html[data-haut="nexus"] .balken-fuell { border-radius: 999px; }
     position: absolute; top: 2px; right: 7px; min-width: 16px; padding: 0 4px; font-size: 0.6rem;
   }
 }
+@media (max-width: 860px) {
+  /* Wie in theme.css: lange Namen brechen um, statt Knoepfe hinauszuschieben. */
+  .haut-nexus .nx-wrap { overflow-wrap: anywhere; }
+  .haut-nexus .nx-wrap table { overflow-wrap: normal; }
+}
 @media (max-width: 760px) {
   .haut-nexus .nx-status { display: none; }
 }
+@media (max-width: 620px) {
+  /* `.nx-wrap` bringt schon einen Rand mit. Beide zusammen liessen neben der
+     Schiene von 375 Pixeln keine 240 fuer den Inhalt. */
+  .haut-nexus .nx-content { padding-left: 0; padding-right: 0; }
+}
 @media (max-width: 560px) {
   .haut-nexus .nx-searchbtn { font-size: 0; gap: 0; padding: 0 9px; }
+  /* Das Symbol misst sich an der Schriftgroesse und waere sonst mit weg. */
+  .haut-nexus .nx-searchbtn .ikon { font-size: 1rem; }
   .haut-nexus .nx-searchbtn .nx-kbd { display: none; }
 }

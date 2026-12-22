@@ -58,6 +58,8 @@ export const fz = {
   eintraege: (id: number) => api<Eintrag[]>(`${base}/${id}/eintraege`),
   eintragen: (id: number, e: Partial<Eintrag>) =>
     api<{ id: number }>(`${base}/${id}/eintraege`, { method: "POST", body: JSON.stringify(e) }),
+  eintragAendern: (id: number, e: Partial<Eintrag>) =>
+    api(`${base}/eintraege/${id}`, { method: "PUT", body: JSON.stringify(e) }),
   eintragLoeschen: (id: number) => api(`${base}/eintraege/${id}`, { method: "DELETE" }),
 };
 
@@ -90,29 +92,69 @@ export function fristText(tage: number): string {
   return `in ${monate} ${monate === 1 ? "Monat" : "Monaten"}`;
 }
 
+// --- Kilometer und Verbrauch ------------------------------------------------
+//
+// Dieselbe Rechnung steht in `server/src/modules/fahrzeug.ts` fuer das Profil.
+// Ein Test vergleicht beide.
+
+type KmEintrag = Pick<Eintrag, "id" | "datum" | "art" | "km" | "liter"> & { betrag?: number | null };
+
+/** Mehr faehrt niemand an einem Tag; was darueber liegt, ist vertippt. */
+const MAX_KM_JE_TAG = 2000;
+
+const nachDatum = (a: KmEintrag, b: KmEintrag) => a.datum.localeCompare(b.datum) || a.id - b.id;
+
 /**
- * Verbrauch aus zwei aufeinanderfolgenden Tankvorgaengen.
+ * Die laengste Folge von Kilometerstaenden, die zueinander passen.
  *
- * Gerechnet wird „Liter dieser Tankung auf die seither gefahrene Strecke" —
- * das ist die uebliche Naeherung und stimmt genau dann, wenn beide Male
- * vollgetankt wurde. Ohne Kilometerstand gibt es kein Ergebnis statt eines
- * falschen.
+ * Ein einziger Stand mit einer Null zu viel (510000 statt 51000) verdarb sonst
+ * Kilometerstand und Verbrauch. Wer aus der Reihe tanzt, bleibt aussen vor.
  */
-export function verbrauch(eintraege: Eintrag[]): { liter100: number | null; proKm: number | null } {
-  const tankungen = eintraege
-    .filter((e) => e.art === "tanken" && e.km != null && e.liter != null)
-    .sort((a, b) => a.datum.localeCompare(b.datum) || a.id - b.id);
-  if (tankungen.length < 2) return { liter100: null, proKm: null };
+export function schluessigeStaende<T extends KmEintrag>(eintraege: T[]): T[] {
+  const alle = eintraege.filter((e) => e.km !== null).sort(nachDatum);
+  const laenge = alle.map(() => 1);
+  const vorgaenger = alle.map(() => -1);
+  let ende = -1;
+  for (let i = 0; i < alle.length; i++) {
+    for (let j = 0; j < i; j++) {
+      const strecke = alle[i].km! - alle[j].km!;
+      const tage = Math.max(1, Math.round((Date.parse(alle[i].datum) - Date.parse(alle[j].datum)) / 864e5));
+      if (strecke < 0 || strecke > MAX_KM_JE_TAG * tage) continue;
+      if (laenge[j] + 1 >= laenge[i]) { laenge[i] = laenge[j] + 1; vorgaenger[i] = j; }
+    }
+    if (ende < 0 || laenge[i] >= laenge[ende]) ende = i;
+  }
+  const folge: T[] = [];
+  for (let i = ende; i >= 0; i = vorgaenger[i]) folge.unshift(alle[i]);
+  return folge;
+}
 
-  const strecke = (tankungen[tankungen.length - 1].km ?? 0) - (tankungen[0].km ?? 0);
+/**
+ * Verbrauch nach der Voll-zu-Voll-Rechnung.
+ *
+ * Die Liter einer Tankung gehoeren zur Strecke DAVOR; die erste fuellt nur den
+ * Ausgangszustand. Fehlt bei einer Tankung der Kilometerstand, zaehlen ihre
+ * Liter zur naechsten mit Stand. Sind die Liter unbekannt, zaehlt der ganze
+ * Abschnitt nicht — lieber kein Ergebnis als ein falsches.
+ */
+export function verbrauch(eintraege: KmEintrag[]): { liter100: number | null; proKm: number | null } {
+  const verlaesslich = new Set(schluessigeStaende(eintraege).map((e) => e.id));
+  let [liter, kosten, strecke, offenLiter, offenKosten] = [0, 0, 0, 0, 0];
+  let letzterStand: number | null = null;
+  let luecke = false;
+  for (const e of eintraege.filter((x) => x.art === "tanken").sort(nachDatum)) {
+    if (e.liter) offenLiter += e.liter;
+    else luecke = true;
+    offenKosten += e.betrag ?? 0;
+    if (!verlaesslich.has(e.id)) continue;
+    if (letzterStand !== null && !luecke) {
+      liter += offenLiter;
+      kosten += offenKosten;
+      strecke += e.km! - letzterStand;
+    }
+    letzterStand = e.km!;
+    [offenLiter, offenKosten, luecke] = [0, 0, false];
+  }
   if (strecke <= 0) return { liter100: null, proKm: null };
-
-  // Die erste Tankung fuellt nur den Ausgangszustand — ihre Liter gehoeren zu
-  // einer Strecke, die wir nicht kennen.
-  const liter = tankungen.slice(1).reduce((s, e) => s + (e.liter ?? 0), 0);
-  const kosten = tankungen.slice(1).reduce((s, e) => s + (e.betrag ?? 0), 0);
-  return {
-    liter100: (liter / strecke) * 100,
-    proKm: kosten > 0 ? kosten / strecke : null,
-  };
+  return { liter100: (liter / strecke) * 100, proKm: kosten > 0 ? kosten / strecke : null };
 }

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  hh, euro, parseBetrag, MONATE, periodeLabel, type Vorschlaege,
-  type Buchung, type Uebertrag, heuteLokal as heute,
+  hh, euro, cent, alsEingabe, datumLabel, MONATE, periodeLabel, type Vorschlaege,
+  type Buchung, type Uebertrag,
 } from "./api";
+import { useAktion } from "../../core/aktion";
+import { heuteLokal as heute, leseZahl } from "../../core/eingabe";
 import { useConfirm, Modal } from "../../core/ui";
 import { Icon } from "../../core/Icon";
 import { useKategorien, useKonten, auswahlNeuLaden } from "./auswahl";
@@ -33,6 +35,9 @@ export function Buchungen() {
   const betragRef = useRef<HTMLInputElement>(null);
 
   const flash = (m: string) => { setToast(m); setTimeout(() => setToast(null), 3500); };
+  const { laeuft, ausfuehren } = useAktion(flash);
+  // Buchungen mit unmöglichem Datum stehen in keinem Monat, also hier.
+  const [unstimmig, setUnstimmig] = useState<Buchung[]>([]);
 
   const [uebertrag, setUebertrag] = useState<Uebertrag | null>(null);
   const [abModal, setAbModal] = useState<string | null>(null);
@@ -51,9 +56,10 @@ export function Buchungen() {
 
   // Der Uebertrag haengt an allen Buchungen davor — nach jeder Aenderung mitladen.
   const laden = useCallback(async () => {
-    const [r, u] = await Promise.all([hh.buchungen(from, to), hh.uebertrag(periode)]);
+    const [r, u, x] = await Promise.all([hh.buchungen(from, to), hh.uebertrag(periode), hh.unstimmig()]);
     setRows(r);
     setUebertrag(u);
+    setUnstimmig(x);
   }, [from, to, periode]);
   useEffect(() => { laden(); }, [laden]);
   useEffect(() => {
@@ -64,14 +70,16 @@ export function Buchungen() {
     const ein = rows.filter((r) => r.art === "eingang").reduce((s, r) => s + r.betrag, 0);
     const aus = rows.filter((r) => r.art === "ausgang").reduce((s, r) => s + r.betrag, 0);
     const ueb = uebertrag?.betrag ?? 0;
-    return { ein, aus, ueb, diff: ueb + ein - aus };
+    return { ein, aus, ueb, diff: cent(ueb + ein - aus) };
   }, [rows, uebertrag]);
 
   async function abSpeichern() {
-    await hh.setUebertragAb(abModal || null);
-    setAbModal(null);
-    await laden();
-    flash(abModal ? `Übertrag wird ab ${periodeLabel(abModal)} gerechnet.` : "Übertrag rechnet wieder ab der ersten Buchung.");
+    await ausfuehren(async () => {
+      await hh.setUebertragAb(abModal || null);
+      setAbModal(null);
+      await laden();
+      flash(abModal ? `Übertrag wird ab ${periodeLabel(abModal)} gerechnet.` : "Übertrag rechnet wieder ab der ersten Buchung.");
+    });
   }
 
   const upd = (patch: Partial<ReturnType<typeof leeresFormular>>) => {
@@ -84,7 +92,7 @@ export function Buchungen() {
     if (datumRef.current?.validity.badInput)
       { setFormError("Das Datum ist unvollständig — bitte Tag, Monat und Jahr angeben."); datumRef.current.focus(); return; }
     if (!form.datum) { setFormError("Bitte ein Datum angeben."); datumRef.current?.focus(); return; }
-    const betrag = parseBetrag(form.betrag);
+    const betrag = leseZahl(form.betrag);
     if (!Number.isFinite(betrag) || betrag <= 0) {
       setFormError("Bitte einen Betrag größer als 0 angeben.");
       betragRef.current?.focus();
@@ -95,21 +103,23 @@ export function Buchungen() {
       kategorie: form.kategorie || null, empfaenger: form.empfaenger || null,
       konto: form.konto || null, notiz: form.notiz || null,
     };
-    if (editId != null) await hh.updateBuchung(editId, payload);
-    else await hh.createBuchung(payload);
-    setForm({ ...leeresFormular(), art: form.art, konto: form.konto });
-    setEditId(null);
-    setFormError(null);
-    await laden();
-    auswahlNeuLaden();
-    flash(editId != null ? "Buchung aktualisiert." : `${euro(betrag)} gebucht.`);
+    await ausfuehren(async () => {
+      if (editId != null) await hh.updateBuchung(editId, payload);
+      else await hh.createBuchung(payload);
+      setForm({ ...leeresFormular(), art: form.art, konto: form.konto });
+      setEditId(null);
+      setFormError(null);
+      await laden();
+      auswahlNeuLaden();
+      flash(editId != null ? "Buchung aktualisiert." : `${euro(betrag)} gebucht.`);
+    });
   }
 
   function edit(b: Buchung) {
     setEditId(b.id);
     setFormError(null);
     setForm({
-      datum: b.datum, art: b.art, betrag: String(b.betrag).replace(".", ","),
+      datum: b.datum, art: b.art, betrag: alsEingabe(b.betrag),
       kategorie: b.kategorie ?? "", empfaenger: b.empfaenger ?? "",
       konto: b.konto ?? "", notiz: b.notiz ?? "",
     });
@@ -119,18 +129,35 @@ export function Buchungen() {
   async function loeschen(b: Buchung) {
     const ok = await confirm({
       title: "Buchung löschen",
-      message: `${euro(b.betrag)} vom ${b.datum} wirklich löschen?`,
+      message: `${euro(b.betrag)} vom ${datumLabel(b.datum)} wirklich löschen?`,
       confirmLabel: "Löschen", danger: true,
     });
     if (!ok) return;
-    await hh.removeBuchung(b.id);
-    await laden();
-    flash("Buchung gelöscht.");
+    await ausfuehren(async () => {
+      await hh.removeBuchung(b.id);
+      await laden();
+      flash("Buchung gelöscht.");
+    });
   }
 
   const blaettern = (n: number) => setAnker(new Date(anker.getFullYear(), anker.getMonth() + n, 1));
   const istDieserMonat =
     anker.getFullYear() === new Date().getFullYear() && anker.getMonth() === new Date().getMonth();
+
+  const zeile = (b: Buchung) => (
+    <tr key={b.id}>
+      <td>{b.datum}</td>
+      <td className={`buch-betrag ${b.art}`}>{b.art === "eingang" ? "+" : "−"} {euro(b.betrag)}</td>
+      <td>{b.empfaenger ?? "–"}</td>
+      <td>{b.kategorie ?? "–"}</td>
+      <td>{b.konto ?? "–"}</td>
+      <td className="cell-note">{b.notiz}</td>
+      <td className="cell-actions">
+        <button className="icon-btn" title="Bearbeiten" onClick={() => edit(b)}><Icon name="bearbeiten" /></button>
+        <button className="icon-btn danger" title="Löschen" onClick={() => loeschen(b)} disabled={laeuft}><Icon name="loeschen" /></button>
+      </td>
+    </tr>
+  );
 
   return (
     <>
@@ -184,7 +211,7 @@ export function Buchungen() {
           </div>
           <div className="modal-actions">
             <button className="btn ghost" onClick={() => setAbModal(null)}>Abbrechen</button>
-            <button className="btn" onClick={abSpeichern}>Speichern</button>
+            <button className="btn" onClick={abSpeichern} disabled={laeuft}>Speichern</button>
           </div>
         </Modal>
       )}
@@ -200,7 +227,7 @@ export function Buchungen() {
         <Waehler wert={form.kategorie} onWahl={(v) => upd({ kategorie: v })} liste={kategorien} platzhalter="Kategorie" className="hh-waehler" />
         <Waehler wert={form.konto} onWahl={(v) => upd({ konto: v })} liste={konten} platzhalter="Konto" className="hh-waehler" />
         <input className="wide" placeholder="Notiz" value={form.notiz} onChange={(e) => upd({ notiz: e.target.value })} />
-        <button className="btn" type="submit">{editId != null ? "Speichern" : <><Icon name="plus" /> Buchen</>}</button>
+        <button className="btn" type="submit" disabled={laeuft}>{editId != null ? "Speichern" : <><Icon name="plus" /> Buchen</>}</button>
         {editId != null && (
           <button type="button" className="btn ghost" onClick={() => { setEditId(null); setFormError(null); setForm(leeresFormular()); }}>
             Abbrechen
@@ -215,24 +242,31 @@ export function Buchungen() {
             <tr><th>Datum</th><th>Betrag</th><th>Empfänger</th><th>Kategorie</th><th>Konto</th><th>Notiz</th><th>Aktionen</th></tr>
           </thead>
           <tbody>
-            {rows.map((b) => (
-              <tr key={b.id}>
-                <td>{b.datum}</td>
-                <td className={`buch-betrag ${b.art}`}>{b.art === "eingang" ? "+" : "−"} {euro(b.betrag)}</td>
-                <td>{b.empfaenger ?? "–"}</td>
-                <td>{b.kategorie ?? "–"}</td>
-                <td>{b.konto ?? "–"}</td>
-                <td className="cell-note">{b.notiz}</td>
-                <td className="cell-actions">
-                  <button className="icon-btn" title="Bearbeiten" onClick={() => edit(b)}><Icon name="bearbeiten" /></button>
-                  <button className="icon-btn danger" title="Löschen" onClick={() => loeschen(b)}><Icon name="loeschen" /></button>
-                </td>
-              </tr>
-            ))}
+            {rows.map(zeile)}
             {rows.length === 0 && <tr><td colSpan={7} className="empty">In {label} wurde noch nichts gebucht.</td></tr>}
           </tbody>
         </table>
       </div>
+
+      {unstimmig.length > 0 && (
+        <div className="panel">
+          <div className="panel-head">
+            <h3>Datum prüfen <span className="panel-sub">{unstimmig.length} {unstimmig.length === 1 ? "Buchung steht" : "Buchungen stehen"} in keinem Monat</span></h3>
+          </div>
+          <p className="modal-hinweis">
+            Diesen Tag gibt es so nicht, meist fehlen beim Jahr die ersten beiden Ziffern. Deshalb zählen diese
+            Buchungen in keiner Monatssumme und keinem Übertrag mit. Mit „Bearbeiten“ kannst du das Datum berichtigen.
+          </p>
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr><th>Datum</th><th>Betrag</th><th>Empfänger</th><th>Kategorie</th><th>Konto</th><th>Notiz</th><th>Aktionen</th></tr>
+              </thead>
+              <tbody>{unstimmig.map(zeile)}</tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       <datalist id="hh-empfaenger">
         {vorschlaege.empfaenger.map((e) => <option key={e} value={e} />)}

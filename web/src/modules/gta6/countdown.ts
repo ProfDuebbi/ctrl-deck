@@ -62,6 +62,17 @@ export function rest(jetzt: Date = new Date()): Rest {
   };
 }
 
+/**
+ * Ganze Tage seit dem Termin: 0 am Tag selbst, vorher negativ.
+ *
+ * Mehr weiss dieses Modul nicht. Ob das Spiel an dem Tag wirklich erschienen
+ * ist, sagt keine Uhr — deshalb zaehlt die Anzeige danach nur weiter.
+ */
+export function tageSeitZiel(jetzt: Date = new Date()): number {
+  const heute = Date.UTC(jetzt.getFullYear(), jetzt.getMonth(), jetzt.getDate());
+  return Math.round((heute - Date.UTC(ZIEL.jahr, ZIEL.monat - 1, ZIEL.tag)) / TAG);
+}
+
 /** Anteil der Wartezeit, der vorbei ist — 0 bis 100, auf eine Stelle. */
 export function fortschritt(jetzt: Date = new Date()): number {
   const start = ankuendigungsDatum().getTime();

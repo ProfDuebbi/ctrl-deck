@@ -1,4 +1,5 @@
 import { api } from "../../core/api";
+import { leseZahl } from "../../core/eingabe";
 
 export interface TimeEntry {
   id: number;
@@ -183,4 +184,44 @@ export function minutesBetween(start: string, ende: string): number | null {
   const diff = eh * 60 + em - (sh * 60 + sm);
   if (diff > 0) return diff;
   return diff < 0 ? diff + 24 * 60 : null;
+}
+
+/** Die Zeitfelder des Formulars. `getippt`: Die Dauer hat jemand von Hand geaendert. */
+export interface ZeitFelder {
+  von: string;
+  bis: string;
+  dauer: string;
+  getippt: boolean;
+}
+
+/**
+ * Die Minuten, die gespeichert werden — oder ein Satz, was noch fehlt.
+ *
+ * Wer nur die Notiz aendert, aendert nicht die Dauer. Ein Stempel ueber zwei
+ * Tage (49 h) hat „von" und „bis" im Abstand einer Stunde, und ein Uebertrag
+ * hat gar keine Uhrzeiten; beides laesst sich aus den Feldern nicht noch
+ * einmal ausrechnen. Eine von Hand getippte Dauer gilt immer, auch neben „von"
+ * und „bis" — so laesst sich eine Pause abziehen.
+ */
+export function dauerAusFormular(
+  f: ZeitFelder,
+  alt: Pick<TimeEntry, "start" | "ende" | "minuten"> | null
+): { minuten: number } | { fehler: string; feld: "von" | "bis" | "dauer" } {
+  if (f.getippt && f.dauer.trim()) {
+    const minuten = Math.round(leseZahl(f.dauer));
+    return minuten > 0 ? { minuten } : { fehler: "Die Dauer muss eine Zahl größer als 0 sein.", feld: "dauer" };
+  }
+
+  const gleich = !!alt && f.von === (alt.start ?? "") && f.bis === (alt.ende ?? "");
+  if (gleich && !f.getippt) return { minuten: alt.minuten };
+  if (gleich) return { fehler: "Die Dauer ist leer. Bitte eine angeben oder „von“ und „bis“ ändern.", feld: "dauer" };
+
+  if (f.von && !f.bis) return { fehler: "Es fehlt die Uhrzeit bei „bis“.", feld: "bis" };
+  if (!f.von && f.bis) return { fehler: "Es fehlt die Uhrzeit bei „von“.", feld: "von" };
+  if (!f.von) return { fehler: "Bitte von und bis angeben — oder eine Dauer in Minuten.", feld: "von" };
+
+  const minuten = minutesBetween(f.von, f.bis);
+  return minuten !== null
+    ? { minuten }
+    : { fehler: "„von“ und „bis“ sind identisch — das ergibt keine Dauer.", feld: "bis" };
 }

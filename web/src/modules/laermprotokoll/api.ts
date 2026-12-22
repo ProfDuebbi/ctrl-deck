@@ -34,6 +34,8 @@ export type { Beteiligte } from "./report";
 
 export const lp = {
   listOwn: () => api<OwnEntry[]>(`${base}/own`),
+  // Die Dauer rechnet der Server aus Start und Ende. Er kennt auch den alten
+  // Stand und laesst sie stehen, wenn sich an den Zeiten nichts geaendert hat.
   createOwn: (e: Partial<OwnEntry>) =>
     api<{ id: number }>(`${base}/own`, { method: "POST", body: JSON.stringify(e) }),
   updateOwn: (id: number, e: Partial<OwnEntry>) =>
@@ -57,13 +59,3 @@ export const lp = {
       method: "POST",
     }),
 };
-
-/** Minuten zwischen HH:MM und HH:MM (oder null). */
-export function minutesBetween(start: string | null, ende: string | null): number | null {
-  if (!start || !ende) return null;
-  const [sh, sm] = start.split(":").map(Number);
-  const [eh, em] = ende.split(":").map(Number);
-  if ([sh, sm, eh, em].some(Number.isNaN)) return null;
-  const diff = eh * 60 + em - (sh * 60 + sm);
-  return diff >= 0 ? diff : null;
-}

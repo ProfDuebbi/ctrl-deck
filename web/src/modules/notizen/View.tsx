@@ -1,12 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useAktion } from "../../core/aktion";
+import { heuteLokal } from "../../core/eingabe";
 import { Icon } from "../../core/Icon";
 import { useConfirm } from "../../core/ui";
 import { useEntsperrt, holeSchluessel } from "../tresor/vault";
 import { Aufschliessen } from "../tresor/Aufschliessen";
+import { LadeFehler } from "../tresor/LadeFehler";
+import { SicherungsHinweis } from "../tresor/SicherungsHinweis";
 import { Editor } from "./Editor";
 import { Markdown } from "./markdown";
+import { aendere, beginne, gesichert, gleich, liesArbeit, ungespeichert, useArbeit, verwirf } from "./entwurf";
 import {
-  datumDe, heuteLokal, kurzfassung, leererEntwurf, nz, OHNE_TITEL, schlagwortListe,
+  datumDe, kurzfassung, leererEntwurf, nz, OHNE_TITEL, schlagwortListe,
   titelKlartext, wannText, zumBearbeiten, zumSenden,
   type Entwurf, type NotizZeile,
 } from "./api";
@@ -26,55 +31,112 @@ import {
  *    angefasst", und was oben bleiben soll, wird angeheftet.
  * 3. WAS GESCHRIEBEN WIRD, SIEHT AUS WIE DAS ERGEBNIS. Der Editor zeigt
  *    fetten Text fett; das Markdown darunter bekommt niemand zu sehen.
+ *
+ * Woran gerade geschrieben wird, liegt nicht hier, sondern in `entwurf.ts`:
+ * Diese Ansicht wird beim Modulwechsel ausgehaengt, und der Text soll das
+ * ueberleben.
  */
 
-type Modus = "lesen" | "bearbeiten";
+/** Was zur gewaehlten Notiz geladen wurde. Traegt ihre Kennung immer bei sich. */
+type Blatt = { id: number; stand: string } & (
+  | { zustand: "offen"; entwurf: Entwurf }
+  /** Verschluesselt, und der Tresor ist zu. */
+  | { zustand: "zu" }
+  /** Verschluesselt, aber nicht mit diesem Schluessel. */
+  | { zustand: "defekt" }
+  | { zustand: "fehler" }
+);
 
-const gleich = (a: Entwurf, b: Entwurf) =>
-  a.titel === b.titel && a.inhalt === b.inhalt && a.schlagworte === b.schlagworte &&
-  a.wiedervorlage === b.wiedervorlage && a.verschluesselt === b.verschluesselt;
+async function ladeBlatt(id: number): Promise<Blatt> {
+  try {
+    const roh = await nz.eine(id);
+    const kopf = { id, stand: roh.updated_at };
+    const key = holeSchluessel();
+    if (roh.verschluesselt && !key) return { ...kopf, zustand: "zu" };
+    try {
+      return { ...kopf, zustand: "offen", entwurf: await zumBearbeiten(roh, key) };
+    } catch {
+      return { ...kopf, zustand: "defekt" };
+    }
+  } catch {
+    return { id, stand: "", zustand: "fehler" };
+  }
+}
+
+/** Ist an dieser Notiz ueberhaupt etwas dran? */
+const leer = (e: Entwurf) =>
+  !e.titel.trim() && !e.inhalt.trim() && !e.schlagworte.trim() && !e.wiedervorlage;
 
 export function View() {
   const confirm = useConfirm();
   const entsperrt = useEntsperrt();
+  /** Die Notiz im Editor, oder null: dann wird gelesen. */
+  const arbeit = useArbeit();
 
   const [liste, setListe] = useState<NotizZeile[] | null>(null);
+  const [ladeFehler, setLadeFehler] = useState(false);
   const [papierkorb, setPapierkorb] = useState(false);
-  const [gewaehlt, setGewaehlt] = useState<number | null>(null);
-  /** Der gespeicherte Stand der gewaehlten Notiz — das, was die Ansicht zeigt. */
-  const [gespeichert, setGespeichert] = useState<Entwurf | null>(null);
-  /** Die Arbeitskopie im Editor. Existiert nur zwischen „Bearbeiten" und Schluss. */
-  const [arbeit, setArbeit] = useState<Entwurf | null>(null);
-  const [modus, setModus] = useState<Modus>("lesen");
-  /** Die gewaehlte Notiz ist verschluesselt und der Tresor ist zu. */
-  const [zu, setZu] = useState(false);
-  const [laeuft, setLaeuft] = useState(false);
+  const [gewaehlt, setGewaehlt] = useState<number | null>(() => liesArbeit()?.id ?? null);
+  const [geladen, setGeladen] = useState<Blatt | null>(null);
   const [fehler, setFehler] = useState<string | null>(null);
   const [suchtext, setSuchtext] = useState("");
   const [tag, setTag] = useState<string | null>(null);
   /** Aufgeschlossene Titel verschluesselter Notizen — nur im Arbeitsspeicher. */
   const [klartitel, setKlartitel] = useState<Map<number, string>>(new Map());
   const [toast, setToast] = useState<string | null>(null);
-  /** Eine frisch angelegte Notiz, die noch nie etwas enthielt. */
-  const frisch = useRef<number | null>(null);
   const titelFeld = useRef<HTMLInputElement>(null);
 
-  const geaendert = !!arbeit && !!gespeichert && !gleich(arbeit, gespeichert);
+  const geaendert = !!arbeit?.text && !gleich(arbeit.text.arbeit, arbeit.text.gespeichert);
+  /*
+   * Schon beim Zeichnen entschieden und nicht erst in einem Effekt danach:
+   * Sperrt der Tresor, ist der Klartext im selben Bild weg.
+   */
+  const blatt: Blatt | null =
+    geladen?.id !== gewaehlt ? null
+      : geladen?.zustand === "offen" && geladen.entwurf.verschluesselt && !entsperrt
+        ? { id: geladen.id, stand: geladen.stand, zustand: "zu" }
+        : geladen;
 
   const flash = (m: string) => {
     setToast(m);
     window.setTimeout(() => setToast(null), 3000);
   };
+  const { laeuft, ausfuehren } = useAktion(setFehler);
+  const { laeuft: beschaeftigt, ausfuehren: handgriff } = useAktion(flash);
 
   // --- Laden ------------------------------------------------------------
 
   const laden = async (imPapierkorb = papierkorb) => {
-    const l = await nz.liste(imPapierkorb);
-    setListe(l);
-    return l;
+    try {
+      setListe(await nz.liste(imPapierkorb));
+      setLadeFehler(false);
+    } catch {
+      setLadeFehler(true);
+    }
   };
 
-  useEffect(() => { void laden(false); }, []);
+  useEffect(() => {
+    void laden(false);
+    if (ungespeichert()) flash("Dein angefangener Text ist noch da.");
+    // Beim Verlassen bleibt nur liegen, was auch jemand geschrieben hat.
+    return () => { if (!ungespeichert()) verwirf(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /**
+   * Die gewaehlte Notiz holen. Kommt die Antwort erst, wenn laengst eine andere
+   * gewaehlt ist, wird sie verworfen — sonst stuende der Text der einen unter
+   * dem Titel der anderen, und Speichern ueberschriebe die falsche.
+   */
+  const schreibt = arbeit !== null;
+  const holen = useCallback(() => {
+    if (gewaehlt === null || schreibt) return;
+    if (geladen?.id === gewaehlt && !(geladen.zustand === "zu" && entsperrt)) return;
+    let verworfen = false;
+    void ladeBlatt(gewaehlt).then((b) => { if (!verworfen) setGeladen(b); });
+    return () => { verworfen = true; };
+  }, [gewaehlt, schreibt, entsperrt, geladen]);
+  useEffect(holen, [holen]);
 
   /**
    * Titel verschluesselter Notizen aufschliessen, sobald der Tresor offen
@@ -102,69 +164,108 @@ export function View() {
     return () => { abgebrochen = true; };
   }, [liste, entsperrt, klartitel]);
 
+  /**
+   * Sperrt der Tresor, verschwindet der Klartext auch aus dem Speicher dieser
+   * Ansicht. Ein zugesperrter Tresor, neben dem noch alle Titel stehen, waere
+   * ein Schloss mit Fenster. Den Text im Editor verschliesst `entwurf.ts`.
+   */
+  useEffect(() => {
+    if (entsperrt) return;
+    setKlartitel(new Map());
+    setGeladen((b) =>
+      b?.zustand === "offen" && b.entwurf.verschluesselt ? { id: b.id, stand: b.stand, zustand: "zu" } : b
+    );
+  }, [entsperrt]);
+
   // --- Speichern --------------------------------------------------------
 
-  const speichern = async (): Promise<boolean> => {
-    if (gewaehlt == null || !arbeit) return true;
-    const id = gewaehlt;
-    const stand = arbeit;
-    setLaeuft(true);
+  /**
+   * Schreiben, aber nicht ueber eine fremde Aenderung hinweg.
+   *
+   * Lehnt der Server ab, wird nachgesehen, warum: Hat sich die Notiz seit dem
+   * Oeffnen geaendert, entscheidet der Mensch, welche Fassung gilt.
+   */
+  const aendernAufDemServer = async (
+    id: number, koerper: Record<string, unknown>, bisher: string | null
+  ): Promise<string> => {
     try {
-      const koerper = await zumSenden(stand, holeSchluessel());
-      const res = await nz.aendernRoh(id, koerper);
-      // Die Zeile in der Liste nachziehen, statt alles neu zu holen.
-      setListe((l) =>
-        l?.map((z) => z.id !== id ? z : {
-          ...z,
-          titel: String(koerper.titel ?? ""),
-          auszug: stand.verschluesselt ? "" : kurzfassung(stand.inhalt),
-          schlagworte: stand.schlagworte,
-          verschluesselt: stand.verschluesselt ? 1 : 0,
-          wiedervorlage: stand.wiedervorlage || null,
-          updated_at: res.updated_at,
-        }) ?? l
-      );
-      if (stand.verschluesselt) setKlartitel((m) => new Map(m).set(id, stand.titel));
-      setGespeichert(stand);
-      setArbeit(null);
-      setModus("lesen");
-      setFehler(null);
-      frisch.current = null;
-      return true;
-    } catch (e) {
-      setFehler(e instanceof Error ? e.message : "Gespeichert wurde nicht.");
-      return false;
-    } finally {
-      setLaeuft(false);
+      return (await nz.aendernRoh(id, { ...koerper, bisher })).updated_at;
+    } catch (grund) {
+      const jetzt = await nz.eine(id).catch(() => null);
+      if (!jetzt || jetzt.updated_at === bisher) throw grund;
+      // Schon angekommen, nur die Antwort ging verloren.
+      if (jetzt.titel === koerper.titel && jetzt.inhalt === koerper.inhalt) return jetzt.updated_at;
+      const ersetzen = await confirm({
+        title: "Inzwischen geändert",
+        message:
+          "Diese Notiz wurde seit dem Öffnen an anderer Stelle geändert, zum Beispiel in einem zweiten Fenster. " +
+          "Soll deine Fassung die andere ersetzen?",
+        confirmLabel: "Ersetzen",
+        danger: true,
+      });
+      if (!ersetzen)
+        throw new Error("Nicht gespeichert. Dein Text steht noch hier, die andere Fassung ist unverändert.");
+      return (await nz.aendernRoh(id, { ...koerper, bisher: jetzt.updated_at })).updated_at;
     }
   };
 
-  /** Ist an dieser Notiz ueberhaupt etwas dran? */
-  const leer = (e: Entwurf) =>
-    !e.titel.trim() && !e.inhalt.trim() && !e.schlagworte.trim() && !e.wiedervorlage;
+  const speichern = (): Promise<boolean> => ausfuehren(async () => {
+    const a = liesArbeit();
+    if (!a?.text) return;
+    const text = a.text.arbeit;
+    if (a.id === null && leer(text)) throw new Error("Die Notiz ist noch leer.");
+    setFehler(null);
 
-  const abbrechen = async () => {
-    if (geaendert) {
+    const koerper = await zumSenden(text, holeSchluessel());
+    let { id } = a;
+    let stand: string;
+    if (id === null) {
+      const neue = await nz.anlegenRoh(koerper);
+      id = neue.id;
+      stand = neue.updated_at;
+    } else {
+      stand = await aendernAufDemServer(id, koerper, a.stand);
+    }
+    const nummer = id;
+    // Erst das Blatt, dann den Entwurf freigeben — sonst blitzt der alte Stand auf.
+    setGeladen(
+      text.verschluesselt && !holeSchluessel()
+        ? { id: nummer, stand, zustand: "zu" }
+        : { id: nummer, stand, zustand: "offen", entwurf: text }
+    );
+    setGewaehlt(nummer);
+    const alles = gesichert(a.fassung, nummer, stand, text);
+    if (text.verschluesselt && holeSchluessel()) setKlartitel((m) => new Map(m).set(nummer, text.titel));
+    if (a.id === null) await laden(false);
+    // Die Zeile in der Liste nachziehen, statt alles neu zu holen.
+    else setListe((l) =>
+      l?.map((z) => z.id !== nummer ? z : {
+        ...z,
+        titel: String(koerper.titel ?? ""),
+        auszug: text.verschluesselt ? "" : kurzfassung(text.inhalt),
+        schlagworte: text.schlagworte,
+        verschluesselt: text.verschluesselt ? 1 : 0,
+        wiedervorlage: text.wiedervorlage || null,
+        updated_at: stand,
+      }) ?? l
+    );
+    if (!alles) flash("Gespeichert. Was du währenddessen geschrieben hast, steht noch im Feld.");
+  });
+
+  /** Fragt, bevor Geschriebenes wegfaellt. */
+  const wegwerfen = async (): Promise<boolean> => {
+    if (ungespeichert()) {
       const ok = await confirm({
         title: "Änderungen verwerfen",
         message: "Was du seit dem letzten Speichern geschrieben hast, geht verloren.",
         confirmLabel: "Verwerfen",
         danger: true,
       });
-      if (!ok) return;
+      if (!ok) return false;
     }
-    // Eine nie gefuellte neue Notiz hinterlaesst keinen leeren Zettel.
-    if (frisch.current != null && gespeichert && leer(gespeichert)) {
-      const id = frisch.current;
-      frisch.current = null;
-      await nz.loeschen(id, true).catch(() => {});
-      setListe((l) => l?.filter((z) => z.id !== id) ?? l);
-      setGewaehlt(null);
-      setGespeichert(null);
-    }
-    setArbeit(null);
-    setModus("lesen");
+    verwirf();
     setFehler(null);
+    return true;
   };
 
   /**
@@ -175,101 +276,54 @@ export function View() {
    * Text wegwirft, ist eine Falle.
    */
   const darfWechseln = async (): Promise<boolean> => {
-    if (modus !== "bearbeiten" || !geaendert) return true;
+    if (!ungespeichert()) { verwirf(); setFehler(null); return true; }
+    // Verschlossenes laesst sich nicht speichern, nur aufschliessen oder aufgeben.
+    if (!liesArbeit()?.text) return wegwerfen();
     const ok = await confirm({
       title: "Ungespeicherte Änderungen",
       message: "Diese Notiz ist noch nicht gespeichert. Jetzt speichern und weiter?",
       confirmLabel: "Speichern",
     });
     if (!ok) return false;
-    return speichern();
+    return (await speichern()) && !ungespeichert();
   };
 
   // --- Auswahl ----------------------------------------------------------
 
-  const oeffne = async (id: number) => {
-    try {
-      const roh = await nz.eine(id);
-      const e = await zumBearbeiten(roh, holeSchluessel());
-      setGespeichert(e);
-      setZu(false);
-    } catch (err) {
-      setGespeichert(null);
-      // „verschlossen" ist kein Fehler, sondern ein Zustand.
-      if (err instanceof Error && err.message === "verschlossen") setZu(true);
-      else setFehler(err instanceof Error ? err.message : "Die Notiz ließ sich nicht laden.");
-    }
-  };
-
   const waehle = async (id: number) => {
-    if (id === gewaehlt) return;
+    if (id === (arbeit ? arbeit.id : gewaehlt)) return;
     if (!(await darfWechseln())) return;
     // Erst jetzt neu sortieren — waehrend des Schreibens bleibt die Liste stehen.
     setListe((l) => l && [...l].sort(
       (a, b) => b.angeheftet - a.angeheftet || b.updated_at.localeCompare(a.updated_at)
     ));
+    setGeladen(null);
     setGewaehlt(id);
-    setGespeichert(null);
-    setArbeit(null);
-    setModus("lesen");
-    setFehler(null);
-    await oeffne(id);
   };
 
-  /**
-   * Sperrt der Tresor, verschwindet der Klartext — auch der in der Liste.
-   * Ein zugesperrter Tresor, neben dem noch alle Titel stehen, waere ein
-   * Schloss mit Fenster.
-   *
-   * EINE Ausnahme: Wer gerade schreibt, verliert seinen Text nicht. Dann
-   * bleibt das Feld stehen, und der Fuss sagt, dass zum Speichern erst
-   * aufgeschlossen werden muss. Ungespeicherte Saetze wegzuwerfen waere ein
-   * groesserer Schaden als der Blick auf einen Bildschirm, vor dem ohnehin
-   * gerade jemand sitzt.
-   */
-  useEffect(() => {
-    if (!entsperrt) {
-      setKlartitel(new Map());
-      if (gespeichert?.verschluesselt && modus === "lesen") {
-        setGespeichert(null);
-        setZu(true);
-      }
-    }
-    if (entsperrt && zu && gewaehlt != null) void oeffne(gewaehlt);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entsperrt]);
-
+  /** Eine neue Notiz entsteht erst beim ersten Speichern. Bis dahin gibt es sie
+   *  nur hier — so bleiben keine leeren Zettel zurueck. */
   const neu = async () => {
     if (!(await darfWechseln())) return;
-    const e = leererEntwurf();
-    const res = await nz.anlegenRoh(await zumSenden(e, null));
-    await laden(false);
-    frisch.current = res.id;
-    setGewaehlt(res.id);
-    setGespeichert(e);
-    setArbeit({ ...e });
-    setModus("bearbeiten");
-    setZu(false);
+    setGewaehlt(null);
+    beginne(null, null, leererEntwurf());
     setFehler(null);
     window.setTimeout(() => titelFeld.current?.focus(), 0);
   };
 
   const bearbeiten = () => {
-    if (!gespeichert) return;
-    setArbeit({ ...gespeichert });
-    setModus("bearbeiten");
+    if (blatt?.zustand !== "offen") return;
+    beginne(blatt.id, blatt.stand, blatt.entwurf);
     setFehler(null);
   };
 
-  const aendere = (teil: Partial<Entwurf>) => setArbeit((a) => (a ? { ...a, ...teil } : a));
-
   // --- Einzelne Handgriffe ---------------------------------------------
 
-  const anheften = async (z: NotizZeile) => {
+  const anheften = (z: NotizZeile) => handgriff(async () => {
     const an = z.angeheftet ? 0 : 1;
     await nz.aendernRoh(z.id, { angeheftet: an });
     setListe((l) => l?.map((x) => (x.id === z.id ? { ...x, angeheftet: an } : x)) ?? l);
-  };
+  });
 
   const inPapierkorb = async (id: number) => {
     const ok = await confirm({
@@ -278,21 +332,19 @@ export function View() {
       confirmLabel: "In den Papierkorb",
     });
     if (!ok) return;
-    await nz.loeschen(id);
-    frisch.current = null;
-    setGewaehlt(null);
-    setGespeichert(null);
-    setArbeit(null);
-    setModus("lesen");
-    await laden();
-    flash("In den Papierkorb gelegt.");
+    await handgriff(async () => {
+      await nz.loeschen(id);
+      setGewaehlt(null);
+      await laden();
+      flash("In den Papierkorb gelegt.");
+    });
   };
 
-  const zurueckholen = async (id: number) => {
+  const zurueckholen = (id: number) => handgriff(async () => {
     await nz.zurueck(id);
     await laden();
     flash("Zurückgeholt.");
-  };
+  });
 
   const endgueltig = async (z: NotizZeile) => {
     const ok = await confirm({
@@ -302,8 +354,10 @@ export function View() {
       danger: true,
     });
     if (!ok) return;
-    await nz.loeschen(z.id, true);
-    await laden();
+    await handgriff(async () => {
+      await nz.loeschen(z.id, true);
+      await laden();
+    });
   };
 
   const leeren = async () => {
@@ -314,14 +368,16 @@ export function View() {
       danger: true,
     });
     if (!ok) return;
-    const r = await nz.papierkorbLeeren();
-    await laden();
-    flash(`${r.geloescht} ${r.geloescht === 1 ? "Notiz" : "Notizen"} gelöscht.`);
+    await handgriff(async () => {
+      const r = await nz.papierkorbLeeren();
+      await laden();
+      flash(`${r.geloescht} ${r.geloescht === 1 ? "Notiz" : "Notizen"} gelöscht.`);
+    });
   };
 
   const schlossUmlegen = async () => {
-    if (!arbeit) return;
-    if (!arbeit.verschluesselt) {
+    if (!arbeit?.text) return;
+    if (!arbeit.text.arbeit.verschluesselt) {
       if (!holeSchluessel()) {
         setFehler("Zum Verschlüsseln muss der Tresor offen sein.");
         return;
@@ -345,10 +401,6 @@ export function View() {
     const neuerModus = !papierkorb;
     setPapierkorb(neuerModus);
     setGewaehlt(null);
-    setGespeichert(null);
-    setArbeit(null);
-    setModus("lesen");
-    setZu(false);
     setTag(null);
     setListe(null);
     await laden(neuerModus);
@@ -358,7 +410,7 @@ export function View() {
 
   const zeilenTitel = (z: NotizZeile): string =>
     z.verschluesselt
-      ? klartitel.get(z.id) || "— verschlüsselt —"
+      ? (entsperrt && klartitel.get(z.id)) || "— verschlüsselt —"
       : z.titel.trim() || OHNE_TITEL;
 
   const schlagworte = useMemo(() => {
@@ -379,11 +431,11 @@ export function View() {
       return [zeilenTitel(z), z.auszug, z.schlagworte].join(" ").toLowerCase().includes(q);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liste, suchtext, tag, klartitel]);
+  }, [liste, suchtext, tag, klartitel, entsperrt]);
 
   /** Die Zeile zur offenen Notiz — fuer Anheften und Zeitangabe. */
   const offeneZeile = liste?.find((z) => z.id === gewaehlt) ?? null;
-  const tresorFehlt = modus === "bearbeiten" && !!arbeit?.verschluesselt && !entsperrt;
+  const text = arbeit?.text ?? null;
 
   // --- Anzeige ----------------------------------------------------------
 
@@ -429,7 +481,10 @@ export function View() {
           )}
 
           <ul className="nz-liste">
-            {liste === null && <li className="empty">lädt…</li>}
+            {ladeFehler && (
+              <li><LadeFehler text="Die Notizen ließen sich nicht laden." onErneut={() => void laden()} /></li>
+            )}
+            {liste === null && !ladeFehler && <li className="empty">lädt…</li>}
             {liste !== null && gefiltert.length === 0 && (
               <li className="empty">
                 {papierkorb
@@ -442,7 +497,7 @@ export function View() {
             {gefiltert.map((z) => (
               <li
                 key={z.id}
-                className={`nz-zeile ${z.id === gewaehlt ? "an" : ""} ${z.angeheftet ? "fest" : ""}`}
+                className={`nz-zeile ${z.id === (arbeit ? arbeit.id : gewaehlt) ? "an" : ""} ${z.angeheftet ? "fest" : ""}`}
               >
                 <button
                   className="nz-zeile-text"
@@ -514,7 +569,94 @@ export function View() {
               Gelöschte Notizen lassen sich zurückholen oder endgültig entfernen —
               geschrieben wird hier nicht.
             </p>
-          ) : gewaehlt == null ? (
+          ) : arbeit && !text ? (
+            // --- Angefangen, und der Tresor hat sich gesperrt --------------
+            entsperrt ? <p className="empty">wird aufgeschlossen…</p> : (
+              <>
+                <Aufschliessen hinweis="Der Tresor hat sich gesperrt und deinen angefangenen Text mit eingeschlossen. Nach dem Aufschließen steht er wieder da, wo du aufgehört hast." />
+                <div className="nz-fuss">
+                  <span className="nz-stand geaendert">nicht gespeichert</span>
+                  <span className="nz-fuss-knoepfe">
+                    <button className="btn ghost small" onClick={() => void wegwerfen()}>Verwerfen</button>
+                  </span>
+                </div>
+              </>
+            )
+          ) : arbeit && text ? (
+            // --- Bearbeiten ------------------------------------------------
+            <>
+              <div className="nz-blatt-kopf">
+                <input
+                  ref={titelFeld}
+                  className="nz-titel"
+                  placeholder="Titel"
+                  value={text.arbeit.titel}
+                  onChange={(e) => aendere({ titel: e.target.value })}
+                />
+                <div className="nz-werkzeuge">
+                  <button
+                    className={`icon-btn ${text.arbeit.verschluesselt ? "an" : ""}`}
+                    title={text.arbeit.verschluesselt ? "Verschlüsselung aufheben" : "Verschlüsseln"}
+                    aria-pressed={text.arbeit.verschluesselt}
+                    onClick={() => void schlossUmlegen()}
+                  >
+                    <Icon name={text.arbeit.verschluesselt ? "schloss" : "schluessel"} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="nz-meta">
+                <label className="feld-mit-label">
+                  <span>Schlagworte</span>
+                  <input
+                    placeholder="z. B. Haus, Auto"
+                    value={text.arbeit.schlagworte}
+                    onChange={(e) => aendere({ schlagworte: e.target.value })}
+                  />
+                </label>
+                <label className="feld-mit-label" title="Erscheint an diesem Tag im Terminfaden">
+                  <span>Wiedervorlage</span>
+                  <input
+                    type="date"
+                    min={heuteLokal()}
+                    value={text.arbeit.wiedervorlage}
+                    onChange={(e) => aendere({ wiedervorlage: e.target.value })}
+                  />
+                </label>
+              </div>
+
+              {arbeit.id !== null && text.arbeit.verschluesselt && !text.gespeichert.verschluesselt && (
+                <SicherungsHinweis />
+              )}
+
+              <Editor
+                key={arbeit.nr}
+                start={text.arbeit.inhalt}
+                onChange={(md) => aendere({ inhalt: md })}
+                onSpeichern={() => void speichern()}
+              />
+
+              <div className="nz-fuss">
+                <span className={`nz-stand ${geaendert ? "geaendert" : ""}`}>
+                  {laeuft ? "wird gespeichert…" : geaendert ? "nicht gespeichert" : "keine Änderung"}
+                </span>
+                {fehler && <span className="nz-fuss-fehler" role="alert"><Icon name="warnung" /> {fehler}</span>}
+                <span className="nz-fuss-knoepfe">
+                  <button className="btn ghost small" onClick={() => void wegwerfen()} disabled={laeuft}>
+                    Abbrechen
+                  </button>
+                  <button
+                    className="btn small"
+                    onClick={() => void speichern()}
+                    disabled={laeuft}
+                    title="Strg+S"
+                  >
+                    Speichern
+                  </button>
+                </span>
+              </div>
+            </>
+          ) : gewaehlt === null ? (
             <div className="nz-leerblatt">
               <Icon name="notizen" />
               <p>Links eine Notiz wählen — oder oben eine neue anfangen.</p>
@@ -523,17 +665,28 @@ export function View() {
                 wird trotzdem eine schlichte Textdatei.
               </p>
             </div>
-          ) : zu ? (
-            <Aufschliessen hinweis="Diese Notiz ist verschlüsselt. Zum Lesen den Tresor aufschließen." />
-          ) : gespeichert === null ? (
+          ) : blatt === null ? (
             <p className="empty">lädt…</p>
-          ) : modus === "lesen" ? (
+          ) : blatt.zustand === "fehler" ? (
+            <LadeFehler text="Die Notiz ließ sich nicht laden." onErneut={() => setGeladen(null)} />
+          ) : blatt.zustand === "defekt" ? (
+            <div className="nz-leerblatt">
+              <Icon name="warnung" />
+              <p>Diese Notiz lässt sich mit dem aktuellen Schlüssel nicht entschlüsseln.</p>
+              <p className="nz-leerblatt-klein">
+                Sie bleibt unverändert liegen, falls der passende Schlüssel wieder auftaucht,
+                etwa aus einer Sicherung.
+              </p>
+            </div>
+          ) : blatt.zustand === "zu" ? (
+            <Aufschliessen hinweis="Diese Notiz ist verschlüsselt. Zum Lesen den Tresor aufschließen." />
+          ) : (
             // --- Ansicht ---------------------------------------------------
             <>
               <div className="nz-blatt-kopf">
                 <h2 className="nz-titel-fest">
-                  {gespeichert.verschluesselt && <Icon name="schloss" />}
-                  {gespeichert.titel.trim() || OHNE_TITEL}
+                  {blatt.entwurf.verschluesselt && <Icon name="schloss" />}
+                  {blatt.entwurf.titel.trim() || OHNE_TITEL}
                 </h2>
                 <div className="nz-werkzeuge">
                   <button className="btn small" onClick={bearbeiten}>
@@ -544,6 +697,7 @@ export function View() {
                       className={`icon-btn ${offeneZeile.angeheftet ? "an" : ""}`}
                       title={offeneZeile.angeheftet ? "Nicht mehr anheften" : "Oben anheften"}
                       aria-pressed={!!offeneZeile.angeheftet}
+                      disabled={beschaeftigt}
                       onClick={() => void anheften(offeneZeile)}
                     >
                       <Icon name="nadel" />
@@ -552,7 +706,7 @@ export function View() {
                   <button
                     className="icon-btn danger"
                     title="In den Papierkorb"
-                    onClick={() => void inPapierkorb(gewaehlt)}
+                    onClick={() => void inPapierkorb(blatt.id)}
                   >
                     <Icon name="loeschen" />
                   </button>
@@ -560,15 +714,15 @@ export function View() {
               </div>
 
               <div className="nz-schild">
-                {schlagwortListe(gespeichert.schlagworte).map((w) => (
+                {schlagwortListe(blatt.entwurf.schlagworte).map((w) => (
                   <span className="nz-zeile-tag" key={w}>{w}</span>
                 ))}
-                {gespeichert.wiedervorlage && (
+                {blatt.entwurf.wiedervorlage && (
                   <span className="nz-schild-teil">
-                    <Icon name="glocke" /> Wiedervorlage {datumDe(gespeichert.wiedervorlage)}
+                    <Icon name="glocke" /> Wiedervorlage {datumDe(blatt.entwurf.wiedervorlage)}
                   </span>
                 )}
-                {gespeichert.verschluesselt && (
+                {blatt.entwurf.verschluesselt && (
                   <span className="nz-schild-teil">
                     <Icon name="schloss" /> verschlüsselt · nicht in der globalen Suche
                   </span>
@@ -581,93 +735,11 @@ export function View() {
               </div>
 
               <div className="nz-md nz-lesen">
-                {gespeichert.inhalt.trim()
-                  ? <Markdown text={gespeichert.inhalt} />
+                {blatt.entwurf.inhalt.trim()
+                  ? <Markdown text={blatt.entwurf.inhalt} />
                   : <p className="empty">Noch nichts geschrieben. Über „Bearbeiten" geht es los.</p>}
               </div>
             </>
-          ) : (
-            // --- Bearbeiten ------------------------------------------------
-            arbeit && (
-              <>
-                <div className="nz-blatt-kopf">
-                  <input
-                    ref={titelFeld}
-                    className="nz-titel"
-                    placeholder="Titel"
-                    value={arbeit.titel}
-                    onChange={(e) => aendere({ titel: e.target.value })}
-                  />
-                  <div className="nz-werkzeuge">
-                    <button
-                      className={`icon-btn ${arbeit.verschluesselt ? "an" : ""}`}
-                      title={arbeit.verschluesselt ? "Verschlüsselung aufheben" : "Verschlüsseln"}
-                      aria-pressed={arbeit.verschluesselt}
-                      onClick={() => void schlossUmlegen()}
-                    >
-                      <Icon name={arbeit.verschluesselt ? "schloss" : "schluessel"} />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="nz-meta">
-                  <label className="feld-mit-label">
-                    <span>Schlagworte</span>
-                    <input
-                      placeholder="z. B. Haus, Auto"
-                      value={arbeit.schlagworte}
-                      onChange={(e) => aendere({ schlagworte: e.target.value })}
-                    />
-                  </label>
-                  <label className="feld-mit-label" title="Erscheint an diesem Tag im Terminfaden">
-                    <span>Wiedervorlage</span>
-                    <input
-                      type="date"
-                      min={heuteLokal()}
-                      value={arbeit.wiedervorlage}
-                      onChange={(e) => aendere({ wiedervorlage: e.target.value })}
-                    />
-                  </label>
-                </div>
-
-                <Editor
-                  key={gewaehlt}
-                  start={gespeichert.inhalt}
-                  onChange={(md) => aendere({ inhalt: md })}
-                  onSpeichern={() => void speichern()}
-                />
-
-                {tresorFehlt && (
-                  <div className="nz-warnung">
-                    <p>
-                      <Icon name="warnung" /> Der Tresor hat sich zwischendurch gesperrt.
-                      Dein Text steht noch da — zum Speichern bitte aufschließen.
-                    </p>
-                    <Aufschliessen hinweis="" />
-                  </div>
-                )}
-
-                <div className="nz-fuss">
-                  <span className={`nz-stand ${geaendert ? "geaendert" : ""}`}>
-                    {laeuft ? "wird gespeichert…" : geaendert ? "nicht gespeichert" : "keine Änderung"}
-                  </span>
-                  {fehler && <span className="nz-fuss-fehler" role="alert"><Icon name="warnung" /> {fehler}</span>}
-                  <span className="nz-fuss-knoepfe">
-                    <button className="btn ghost small" onClick={() => void abbrechen()} disabled={laeuft}>
-                      Abbrechen
-                    </button>
-                    <button
-                      className="btn small"
-                      onClick={() => void speichern()}
-                      disabled={laeuft || tresorFehlt}
-                      title="Strg+S"
-                    >
-                      Speichern
-                    </button>
-                  </span>
-                </div>
-              </>
-            )
           )}
         </section>
       </div>

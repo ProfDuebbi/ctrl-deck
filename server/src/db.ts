@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { DB_PATH, DATA_DIR, ANHANG_BESTAENDE } from "./paths.js";
+import { EingabeFehler, heuteLokal } from "./eingabe.js";
 import type { Ergebnis, Treiber, Wert, Zeile } from "./db/schnittstelle.js";
+import { aufDiePlatte, entferne, grund, verschiebe } from "./db/dateien.js";
+import { istEigenerRest, stempel, ueberzaehlige, zeitAusName } from "./db/namen.js";
+import { neu, raeumeNachAbbruch, raeumeVorbereitetes, tausche } from "./db/tausch.js";
 import { SqliteTreiber } from "./db/sqlite.js";
 import { verbindeLibsql } from "./db/libsql.js";
 
@@ -46,6 +51,7 @@ export async function starteDatenbank(): Promise<Treiber> {
   if (url) {
     treiber = await verbindeLibsql(url, process.env.DB_TOKEN);
   } else {
+    await raeumeNachAbbruch();
     treiber = new SqliteTreiber(DB_PATH);
   }
 
@@ -128,8 +134,6 @@ export async function setSetting(key: string, value: string): Promise<void> {
   );
 }
 
-const stamp = () => new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-
 /**
  * Kann diese Installation durch Kopieren sichern?
  *
@@ -140,16 +144,6 @@ const stamp = () => new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
  */
 export function sicherungMoeglich(): boolean {
   return verbunden().datei !== null;
-}
-
-/** Der Dateitreiber — oder ein klarer Fehler, wenn extern gespeichert wird. */
-function dateiTreiber(): SqliteTreiber {
-  const t = verbunden();
-  if (!(t instanceof SqliteTreiber))
-    throw new Error(
-      `Sichern durch Kopieren geht nur bei einer lokalen Datei, nicht bei „${t.bezeichnung}".`
-    );
-  return t;
 }
 
 /**
@@ -227,36 +221,103 @@ function ordnerInhalt(dir: string): { anzahl: number; groesse: number } {
 }
 
 /**
- * Erzeugt eine Sicherung und gibt ihren Pfad zurueck.
+ * Sichern, Aufraeumen und Zurueckspielen laufen nacheinander.
  *
- * Zwei Wege, eine Form: Bei der lokalen Datei wird kopiert (schnell, exakt,
- * seit Juli erprobt — daran aendert sich nichts). Bei einer angeschlossenen
- * Datenbank wird der Inhalt ausgelesen und als JSON geschrieben.
+ * Zwei Klicks auf „Jetzt sichern" kaemen sich sonst bei den vorlaeufigen Namen
+ * in die Quere, und ein Zurueckspielen liefe in eine halbe Sicherung.
  */
-export async function createBackup(prefix = "ctrl-deck"): Promise<string> {
-  if (!sicherungMoeglich()) {
-    const ziel = path.join(BACKUP_DIR, `${prefix}_${stamp()}.json`);
-    const { exportiere } = await import("./db/export.js");
-    return exportiere(ziel, anhangOrdner(ziel));
-  }
-  const t = dateiTreiber();
-  await t.checkpoint();
-  const target = path.join(BACKUP_DIR, `${prefix}_${stamp()}.db`);
-  fs.copyFileSync(t.datei, target);
-  // Jeder Bestand in seinen eigenen Unterordner — sonst kollidierten die
-  // laufenden Nummern zweier Tabellen (beide fangen bei 1.bin an).
-  for (const bestand of ANHANG_BESTAENDE) {
-    if (ordnerInhalt(bestand.dir).anzahl === 0) continue;
-    fs.cpSync(bestand.dir, path.join(anhangOrdner(target), bestand.name), { recursive: true });
-  }
-  return target;
+let schlange: Promise<unknown> = Promise.resolve();
+function nacheinander<T>(arbeit: () => Promise<T>): Promise<T> {
+  const lauf = schlange.then(arbeit, arbeit);
+  schlange = lauf.catch(() => {});
+  return lauf;
 }
 
-/** Loescht eine Sicherung samt ihrem Anhang-Ordner. */
-export function deleteBackup(name: string): void {
+/**
+ * Ein Name mit einem Zeitstempel, den noch keine Sicherung traegt, egal welcher
+ * Art. Sonst waere bei zweien in derselben Sekunde offen, welche die neuere ist.
+ */
+function freierName(prefix: string, endung: string): string {
+  const vergeben = new Set(fs.readdirSync(BACKUP_DIR).map((n) => /_([\dT-]{19})\./.exec(n)?.[1]));
+  const zeit = new Date();
+  while (vergeben.has(stempel(zeit))) zeit.setSeconds(zeit.getSeconds() + 1);
+  return path.join(BACKUP_DIR, `${prefix}_${stempel(zeit)}.${endung}`);
+}
+
+/** Liegengebliebene Bruchstuecke eines abgebrochenen Laufs. */
+async function raeumeReste(): Promise<void> {
+  for (const name of fs.readdirSync(BACKUP_DIR).filter(istEigenerRest)) {
+    try { await entferne(path.join(BACKUP_DIR, name)); } catch { /* beim naechsten Mal */ }
+  }
+}
+
+/**
+ * Erzeugt eine Sicherung und gibt ihren Pfad zurueck.
+ *
+ * Zwei Wege, eine Form: Bei der lokalen Datei schreibt SQLite selbst eine
+ * Kopie, bei einer angeschlossenen Datenbank wird der Inhalt ausgelesen und als
+ * JSON geschrieben.
+ *
+ * Beides entsteht unter vorlaeufigem Namen (`.teil`) und bekommt den richtigen
+ * erst, wenn alles da ist. Vorher blieb nach einem Abbruch — Platte voll — eine
+ * Sicherung ohne ihre Anhaenge in der Liste stehen und sah aus wie jede andere.
+ */
+export function createBackup(prefix = "ctrl-deck"): Promise<string> {
+  return nacheinander(() => sichere(prefix));
+}
+
+async function sichere(prefix: string): Promise<string> {
+  await raeumeReste();
+  const t = verbunden();
+  const ziel = freierName(prefix, t instanceof SqliteTreiber ? "db" : "json");
+  const teil = `${ziel}.teil`;
+  const anhaenge = anhangOrdner(ziel);
+  try {
+    if (t instanceof SqliteTreiber) {
+      // Datenbank und Anhaenge muessen derselbe Stand sein, deshalb wartet so
+      // lange alles andere.
+      await t.exklusiv(async () => {
+        await t.kopiereNach(teil);
+        // Jeder Bestand in seinen eigenen Unterordner — sonst kollidierten die
+        // laufenden Nummern zweier Tabellen (beide fangen bei 1.bin an).
+        for (const bestand of ANHANG_BESTAENDE) {
+          if (ordnerInhalt(bestand.dir).anzahl === 0) continue;
+          await fs.promises.cp(bestand.dir, path.join(`${anhaenge}.teil`, bestand.name), { recursive: true });
+        }
+      });
+      await t.checkpoint();
+    } else {
+      const { exportiere } = await import("./db/export.js");
+      await exportiere(teil, `${anhaenge}.teil`);
+    }
+    aufDiePlatte(teil);
+    // Die Anhaenge zuerst: Eine Sicherung ist erst da, wenn ihre Hauptdatei es ist.
+    if (fs.existsSync(`${anhaenge}.teil`)) await verschiebe(`${anhaenge}.teil`, anhaenge);
+    await verschiebe(teil, ziel);
+    return ziel;
+  } catch (fehler) {
+    console.error("[backup]", fehler);
+    for (const p of [teil, `${anhaenge}.teil`, anhaenge]) try { await entferne(p); } catch { /* beim naechsten Mal */ }
+    throw new EingabeFehler(`Das Sichern ist gescheitert. ${grund(fehler)}`, 500);
+  }
+}
+
+/**
+ * Loescht eine Sicherung samt ihrem Anhang-Ordner.
+ *
+ * Die Hauptdatei zuerst und ohne Fehler zu verschlucken: Ist sie gerade
+ * geoeffnet, bleibt sie liegen — dann muessen auch ihre Anhaenge bleiben.
+ */
+export async function deleteBackup(name: string): Promise<void> {
   const p = path.join(BACKUP_DIR, name);
-  try { fs.rmSync(p); } catch { /* egal */ }
-  try { fs.rmSync(anhangOrdner(p), { recursive: true, force: true }); } catch { /* egal */ }
+  if (!fs.existsSync(p)) throw new EingabeFehler("Diese Sicherung gibt es nicht mehr.", 404);
+  try {
+    await entferne(p);
+  } catch (fehler) {
+    console.warn("[backup]", fehler);
+    throw new EingabeFehler(`Die Sicherung wurde nicht gelöscht. ${grund(fehler)}`, 409);
+  }
+  try { await entferne(anhangOrdner(p)); } catch (fehler) { console.warn("[backup] Anhaenge blieben liegen:", fehler); }
 }
 
 export interface BackupInfo {
@@ -270,70 +331,286 @@ export interface BackupInfo {
   dateien: number;
 }
 
-/** Alle Sicherungen, neueste zuerst. */
+/** Alle Sicherungen, neueste zuerst. Das Datum kommt aus dem Namen (siehe `db/namen.ts`). */
 export function listBackups(): BackupInfo[] {
-  return fs
-    .readdirSync(BACKUP_DIR)
-    .filter(istSicherung)
-    .map((name) => {
-      const p = path.join(BACKUP_DIR, name);
-      const st = fs.statSync(p);
-      const anhaenge = ordnerInhalt(anhangOrdner(p));
-      return {
-        name,
-        size: st.size + anhaenge.groesse,
-        at: st.mtime.toISOString(),
-        auto: name.startsWith("auto_"),
-        safety: name.startsWith("pre-restore_"),
-        dateien: anhaenge.anzahl,
-      };
-    })
-    .sort((a, b) => b.at.localeCompare(a.at));
+  const liste: BackupInfo[] = [];
+  for (const name of fs.readdirSync(BACKUP_DIR).filter(istSicherung)) {
+    const p = path.join(BACKUP_DIR, name);
+    let st: fs.Stats;
+    try { st = fs.statSync(p); } catch { continue; } // gerade geloescht
+    const anhaenge = ordnerInhalt(anhangOrdner(p));
+    liste.push({
+      name,
+      size: st.size + anhaenge.groesse,
+      at: zeitAusName(name) ?? st.mtime.toISOString(),
+      auto: name.startsWith("auto_"),
+      safety: name.startsWith("pre-restore_"),
+      dateien: anhaenge.anzahl,
+    });
+  }
+  return liste.sort((a, b) => b.at.localeCompare(a.at) || b.name.localeCompare(a.name));
 }
 
-/** Alte Backups aufraeumen — nur die neuesten `keep` behalten. */
-export function pruneBackups(keep = 14): void {
-  for (const b of listBackups().slice(keep)) deleteBackup(b.name);
+/** So viele Sicherungen bleiben auf diesem Rechner. */
+export const LOKALE_KOPIEN = 14;
+
+/**
+ * Alte Sicherungen wegraeumen. `eben` ist die gerade erstellte, sie bleibt in
+ * jedem Fall. Fremde Dateien im Ordner zaehlen nicht mit und bleiben liegen.
+ */
+export async function pruneBackups(eben: string): Promise<void> {
+  for (const name of ueberzaehlige(fs.readdirSync(BACKUP_DIR), LOKALE_KOPIEN, path.basename(eben))) {
+    try { await deleteBackup(name); } catch { /* gerade geoeffnet: beim naechsten Mal */ }
+  }
+}
+
+// --- Tagessicherung und einmaliges Aufraeumen -----------------------------
+
+/**
+ * Hochzaehlen, wenn eine Fassung vorhandene Daten umbaut (Spalten nachzieht,
+ * die Datei neu schreibt). Der erste Start damit sichert auch dann, wenn es
+ * heute schon eine Tagessicherung gab: Die kennt nicht, was seither dazukam.
+ */
+const UMBAU = "1";
+const KEY_UMBAU = "gesichert_vor_umbau";
+
+let tagesFehler: string | null = null;
+/** Warum die Tagessicherung bei diesem Start gescheitert ist, sonst `null`. */
+export const tagessicherungFehler = () => tagesFehler;
+
+/** Eine Datenbank, in der ausser den Grundeinstellungen noch nichts steht. */
+async function nochLeer(): Promise<boolean> {
+  return !(await db.eine(
+    "SELECT 1 FROM sqlite_master WHERE type='table' AND name <> 'settings' AND name NOT LIKE 'sqlite_%'"
+  ));
 }
 
 /**
- * Stellt Daten und Anhaenge aus einer Sicherung wieder her. Vorher wird der
- * aktuelle Stand automatisch gesichert. Gibt den Pfad dieser Sicherheitskopie
- * zurueck.
+ * Hoechstens einmal pro Kalendertag, beim Start — und zwar VOR den Migrationen:
+ * Geht nach einem Update eine davon schief, ist der Stand davor gesichert.
+ *
+ * Wirft nie. Eine volle Platte darf den Start nicht verhindern; der Dialog
+ * „Backups verwalten" zeigt den Grund an.
+ */
+export async function tagessicherung(): Promise<void> {
+  try {
+    const heute = heuteLokal();
+    const leer = await nochLeer();
+    const umgebaut = (await getSetting(KEY_UMBAU)) === UMBAU;
+    if (leer || (umgebaut && (await getSetting("last_auto_backup")) === heute)) {
+      if (leer) await setSetting(KEY_UMBAU, UMBAU); // nichts da, was umzubauen waere
+      return;
+    }
+    const ziel = await createBackup("auto");
+    await setSetting("last_auto_backup", heute);
+    await setSetting(KEY_UMBAU, UMBAU);
+    await pruneBackups(ziel);
+    console.log(`[backup] automatisches Tages-Backup erstellt (${heute})`);
+  } catch (fehler) {
+    tagesFehler = fehler instanceof EingabeFehler ? fehler.message : `Das Sichern ist gescheitert. ${grund(fehler)}`;
+    console.warn("[backup] automatisches Backup fehlgeschlagen:", fehler);
+  }
+}
+
+/**
+ * Einmalig: Reste frueher geloeschter Eintraege aus der Datei schaffen.
+ *
+ * Seit `secure_delete` an ist, entstehen keine neuen. Was davor geloescht oder
+ * nachtraeglich verschluesselt wurde, steht aber noch in freien Bereichen der
+ * Datei. Laeuft erst, wenn es eine Tagessicherung gibt, und wirft nie.
+ */
+export async function bereinigeEinmalig(): Promise<void> {
+  try {
+    const t = verbunden();
+    if (!(t instanceof SqliteTreiber) || tagesFehler || (await getSetting("datei_bereinigt"))) return;
+    await t.raeumeAuf();
+    await setSetting("datei_bereinigt", "1");
+    console.log("[db] Reste geloeschter Eintraege aus der Datei entfernt");
+  } catch (fehler) {
+    console.warn("[db] Aufraeumen der Datei verschoben:", fehler);
+  }
+}
+
+// --- Zurueckspielen -------------------------------------------------------
+
+export interface Wiederhergestellt {
+  /** Name der Sicherung, die den Stand unmittelbar davor enthaelt. */
+  sicherheitskopie: string;
+  /** Anhaenge, die der Bestand kennt, die in der Sicherung aber fehlen. */
+  fehlendeAnhaenge: number;
+}
+
+/**
+ * Stellt Daten und Anhaenge aus einer Sicherung wieder her.
+ *
+ * Reihenfolge: pruefen und vorbereiten (der laufende Bestand bleibt unberuehrt),
+ * den jetzigen Stand sichern, austauschen, Tabellen nachziehen. Scheitert etwas,
+ * gilt weiter der bisherige Stand.
+ *
+ * `richteEin` legt die Tabellen aller Module an: Eine aeltere Sicherung kennt
+ * die neueren noch nicht, und ohne das antworteten sie bis zum naechsten
+ * Neustart nur mit Fehlern.
  *
  * Eine `.json`-Sicherung laesst sich in BEIDE Richtungen einspielen — in die
  * lokale Datei ebenso wie in eine angeschlossene Datenbank. Das ist der Weg,
  * auf dem ein Bestand umzieht.
  */
-export async function restoreDatabase(backupPath: string): Promise<string> {
-  if (backupPath.endsWith(".json")) {
-    const safety = await createBackup("pre-restore");
-    const { spieleEin } = await import("./db/export.js");
-    await spieleEin(backupPath, anhangOrdner(backupPath));
-    return safety;
-  }
+export function restoreDatabase(quelle: string, richteEin: () => Promise<void>): Promise<Wiederhergestellt> {
+  return nacheinander(async () => {
+    try {
+      const t = verbunden();
+      return t instanceof SqliteTreiber
+        ? await stelleDateiWiederHer(t, quelle, richteEin)
+        : await stelleFernWiederHer(t, quelle, richteEin);
+    } catch (fehler) {
+      if (fehler instanceof EingabeFehler) throw fehler;
+      console.error("[backup]", fehler);
+      throw new EingabeFehler(`Das Zurückspielen ist gescheitert, es gilt weiter der bisherige Stand. ${grund(fehler)}`, 500);
+    }
+  });
+}
 
-  const t = dateiTreiber();
-  const safety = await createBackup("pre-restore");
-  await t.zu();
-  for (const suffix of ["-wal", "-shm"]) {
-    const f = t.datei + suffix;
-    if (fs.existsSync(f)) { try { fs.rmSync(f); } catch { /* egal */ } }
-  }
-  fs.copyFileSync(backupPath, t.datei);
+async function stelleDateiWiederHer(
+  t: SqliteTreiber, quelle: string, richteEin: () => Promise<void>
+): Promise<Wiederhergestellt> {
+  const { leseExport, spieleEin } = await import("./db/export.js");
+  await raeumeVorbereitetes();
+  try {
+    const stand = quelle.endsWith(".json") ? leseExport(quelle) : null;
+    if (!stand) {
+      // Geprueft wird die Kopie. Die Sicherung selbst wird nur gelesen.
+      await fs.promises.copyFile(quelle, neu(DB_PATH));
+      pruefeDatei(neu(DB_PATH));
+    }
+    for (const bestand of ANHANG_BESTAENDE) {
+      fs.mkdirSync(neu(bestand.dir), { recursive: true });
+      const von = anhangQuelle(anhangOrdner(quelle), bestand.name);
+      for (const name of von ? fs.readdirSync(von) : [])
+        if (/^\d+\.bin$/.test(name)) await fs.promises.copyFile(path.join(von!, name), path.join(neu(bestand.dir), name));
+    }
 
-  // Die Anhaenge muessen zum wiederhergestellten Stand passen. Der Ordner wird
-  // deshalb ersetzt und nicht ergaenzt: Dateien aus der Zukunft haetten hier
-  // keinen Eintrag mehr, der auf sie zeigt. Verloren geht dabei nichts — die
-  // Sicherheitskopie von eben enthaelt sie.
-  const quelle = anhangOrdner(backupPath);
-  for (const bestand of ANHANG_BESTAENDE) {
-    fs.rmSync(bestand.dir, { recursive: true, force: true });
-    fs.mkdirSync(bestand.dir, { recursive: true });
-    const von = anhangQuelle(quelle, bestand.name);
-    if (von) fs.cpSync(von, bestand.dir, { recursive: true });
+    // Ab hier wartet alles andere: Was jetzt noch gespeichert wuerde, stuende
+    // weder in der Sicherheitskopie noch im neuen Stand.
+    return await t.exklusiv(async () => {
+      const sicherheitskopie = await sichere("pre-restore");
+      if (stand) {
+        // Der Export braucht ein Schema, in das er passt: eine Kopie von jetzt.
+        await fs.promises.copyFile(sicherheitskopie, neu(DB_PATH));
+        const ziel = new SqliteTreiber(neu(DB_PATH));
+        try { await spieleEin(ziel, stand, null); } finally { await ziel.schliesse(); }
+      } else {
+        await uebernimmKonto(neu(DB_PATH));
+      }
+      const fehlendeAnhaenge = zaehleFehlende(neu(DB_PATH));
+      aufDiePlatte(neu(DB_PATH));
+      await t.checkpoint();
+      await tausche(t, richteEin);
+      return { sicherheitskopie: path.basename(sicherheitskopie), fehlendeAnhaenge };
+    });
+  } finally {
+    try { await raeumeVorbereitetes(); } catch { /* beim naechsten Start */ }
   }
+}
 
-  await t.auf();
-  return safety;
+async function stelleFernWiederHer(
+  t: Treiber, quelle: string, richteEin: () => Promise<void>
+): Promise<Wiederhergestellt> {
+  if (!quelle.endsWith(".json"))
+    throw new EingabeFehler("Diese Sicherung stammt aus einer lokalen Datei und passt nicht in die angeschlossene Datenbank.");
+  const { leseExport, spieleEin } = await import("./db/export.js");
+  const stand = leseExport(quelle);
+  const sicherheitskopie = await sichere("pre-restore");
+  await spieleEin(t, stand, anhangOrdner(quelle));
+  const name = path.basename(sicherheitskopie);
+  try {
+    await richteEin();
+    let fehlendeAnhaenge = 0;
+    for (const b of ANHANG_BESTAENDE)
+      fehlendeAnhaenge += (await db.eine<{ n: number }>(`SELECT COUNT(*) AS n FROM "${b.tabelle}" WHERE inhalt IS NULL`))!.n;
+    return { sicherheitskopie: name, fehlendeAnhaenge };
+  } catch (fehler) {
+    // Hier gibt es keine Datei zum Zuruecktauschen, aber die Kopie von eben.
+    try {
+      await spieleEin(t, leseExport(sicherheitskopie), anhangOrdner(sicherheitskopie));
+    } catch (rueckweg) {
+      console.error("[backup]", fehler, rueckweg);
+      throw new EingabeFehler(
+        `Das Zurückspielen ist gescheitert, und der bisherige Stand ließ sich nicht zurückholen. Er liegt als „${name}“ in der Liste der Sicherungen.`, 500);
+    }
+    throw fehler;
+  }
+}
+
+/** Oeffnet eine Datenbankdatei neben der laufenden, nur fuer die Dauer von `tu`. */
+function mitDatei<T>(datei: string, tu: (d: DatabaseSync) => T): T {
+  const d = new DatabaseSync(datei);
+  try { return tu(d); } finally { d.close(); }
+}
+
+/** Unversehrt und wirklich eine Sicherung von CTRL·DECK? */
+function pruefeDatei(datei: string): void {
+  let gut = false;
+  try {
+    gut = mitDatei(datei, (d) =>
+      Object.values(d.prepare("PRAGMA quick_check").get() ?? {})[0] === "ok" &&
+      d.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('settings', 'konto')").all().length === 2);
+  } catch (fehler) {
+    console.warn("[backup] Sicherung ist unlesbar:", fehler);
+  }
+  if (!gut) throw new EingabeFehler("Diese Datei ist beschädigt oder keine Sicherung von CTRL·DECK. Es wurde nichts verändert.");
+}
+
+/**
+ * Anmeldepasswort, gueltige Sitzungen und das zweite Laufwerk von JETZT in den
+ * vorbereiteten Stand schreiben (Begruendung bei `BLEIBT` in `db/export.ts`).
+ * Mit den Tabellen von jetzt, denn die der Sicherung koennen aelter sein.
+ */
+async function uebernimmKonto(datei: string): Promise<void> {
+  const { RECHNER_EINSTELLUNGEN } = await import("./db/export.js");
+  const konto = await db.alle("SELECT * FROM konto");
+  const sitzungen = await db.alle("SELECT * FROM sitzungen WHERE laeuft_ab >= ?", new Date().toISOString());
+  const rechner = await db.alle(`SELECT key, value FROM settings WHERE ${RECHNER_EINSTELLUNGEN}`);
+  const bauplan = async (name: string) =>
+    (await db.eine<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type='table' AND name = ?", name))!.sql;
+  const plaene = { konto: await bauplan("konto"), sitzungen: await bauplan("sitzungen") };
+
+  mitDatei(datei, (d) => {
+    const fuelle = (tabelle: string, zeilen: Zeile[]) => {
+      for (const z of zeilen) {
+        const spalten = Object.keys(z);
+        d.prepare(`INSERT INTO "${tabelle}" (${spalten.map((s) => `"${s}"`).join(", ")}) VALUES (${spalten.map(() => "?").join(", ")})`)
+          .run(...(Object.values(z) as never[]));
+      }
+    };
+    // Aeltere Sicherungen sind im WAL-Betrieb geschrieben; hier soll am Ende
+    // alles in der einen Datei stehen.
+    d.exec("PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON; BEGIN;");
+    d.exec("DROP TABLE IF EXISTS sitzungen;");
+    d.exec(plaene.sitzungen);
+    fuelle("sitzungen", sitzungen);
+    if (konto.length) {
+      d.exec("DROP TABLE konto;");
+      d.exec(plaene.konto);
+      fuelle("konto", konto);
+    }
+    if (rechner.length) {
+      d.exec(`DELETE FROM settings WHERE ${RECHNER_EINSTELLUNGEN};`);
+      fuelle("settings", rechner);
+    }
+    d.exec("COMMIT;");
+  });
+}
+
+/** Wie viele Anhaenge der vorbereitete Stand kennt, ohne dass die Datei dazu da ist. */
+function zaehleFehlende(datei: string): number {
+  return mitDatei(datei, (d) => {
+    let fehlt = 0;
+    for (const b of ANHANG_BESTAENDE) {
+      const spalten = d.prepare(`PRAGMA table_info("${b.tabelle}")`).all().map((c) => c.name);
+      if (!spalten.length) continue; // Modul gab es damals noch nicht
+      const ids = d.prepare(`SELECT id FROM "${b.tabelle}" ${spalten.includes("inhalt") ? "WHERE inhalt IS NULL" : ""}`).all();
+      fehlt += ids.filter((z) => !fs.existsSync(path.join(neu(b.dir), `${z.id}.bin`))).length;
+    }
+    return fehlt;
+  });
 }

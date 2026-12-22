@@ -26,11 +26,98 @@ was in der Oberfläche steht.
 - **Revolut-Export** wird gelesen: Abschlussdatum statt Startdatum, Gebühr
   eingerechnet. Vorgemerkte, abgelehnte und rückgängig gemachte Umsätze
   zählen nicht mit, das gilt auch für die „Info“-Spalte der Sparkasse.
+- **Fahrzeug-Einträge bearbeiten.** Tankfüllungen, Werkstatt und Kosten
+  lassen sich nachträglich ändern, statt sie zu löschen und neu einzutragen.
+
+### Geändert
+- **Sicherungen** entstehen vor dem Start der Module und nach Ortszeit.
+  Bringt ein Update einen Umbau der Datenbank mit, wird vorher immer frisch
+  gesichert. Auf dem zweiten Laufwerk bleiben die sieben neuesten.
+- **Pausierte Einnahmen** laufen ab dem laufenden Monat weiter. Die Monate
+  der Pause werden nicht nachgebucht, und Bearbeiten hebt eine Pause nicht
+  mehr auf.
+- **Beträge und Zahlen** werden überall gleich gelesen: „1.250“ ist
+  eintausendzweihundertfünfzig. Was sich nicht lesen lässt, wird gemeldet
+  statt geraten. Unmögliche Tage und zweistellige Jahre werden abgelehnt.
 
 ### Behoben
+- **Kontoauszug:** Wiederkehrende Einnahmen und gebuchte Fixkosten werden
+  erkannt und nicht mehr doppelt gebucht. Die Zuordnung steht in der
+  Vorschau und lässt sich abwählen. Sieht ein Eingang nur ungefähr so aus wie
+  ein schon gebuchter, bleibt er zunächst ohne Haken.
+- **Kontoauszug:** Gleiche Umsätze auf zwei Konten gelten nicht mehr als
+  derselbe. „Schon importiert“ lässt sich trotzdem von Hand übernehmen.
+- **Kontoauszug:** Beträge in fremder Währung wurden als Euro gebucht. Jetzt
+  werden sie nur gezählt und genannt.
+- **Kontoauszug:** Dateien der ING, Soll- und Haben-Spalten und einzelne
+  Anführungszeichen im Text werden richtig gelesen. Eine Datei darf bis zu
+  4 MB groß sein.
+- **Kontoauszug:** Einkäufe am Monatsende rutschen nicht mehr in den
+  Folgemonat.
 - Ein zweiter Import derselben Umsätze aus einer **anders aufgebauten
   Datei** legte sie doppelt an. Jetzt erkennt der Import sie an Buchungstag,
   Betrag und Richtung wieder.
+- **Haushalt:** „Bleibt übrig“ zählt nur Einnahmen, die gerade laufen.
+  Jahresbericht und Jahresvergleich nennen dieselben Summen. Buchungen mit
+  unmöglichem Datum stehen unter „Datum prüfen“.
+- **Haushalt:** Ein Doppelklick bucht nicht mehr zweimal, und wenn das
+  Speichern scheitert, steht es da.
+- **Kündigungsfristen, Hauptuntersuchung und Versicherung** verschwinden
+  nicht mehr aus den Terminen, sobald sie verstrichen sind.
+- **Lärmprotokoll:** Zeiten über Mitternacht werden richtig berechnet, auch
+  bei alten Einträgen, in der Statistik und im Bericht.
+- **Stechuhr:** Eine geänderte Notiz lässt die Dauer stehen, und eine von
+  Hand eingetippte Dauer gilt.
+- **Aufgaben:** Monatliches zum 31. bleibt am Monatsende, lange Überfälliges
+  springt auf den nächsten offenen Termin, und ein Doppelklick hakt nicht
+  zweimal ab.
+- **Zähler:** Ein Zählertausch wird erkannt, statt den Verbrauch zu
+  verfälschen.
+- **Fahrzeug:** Der Verbrauch stimmt auch, wenn ein Kilometerstand fehlt oder
+  vertippt ist.
+- **GTA VI:** Nach dem Erscheinen zählt der Countdown die Tage seitdem.
+- **Sicherungen:** Auf dem zweiten Laufwerk blieben alte Stände stehen, und
+  neue wurden weggeräumt. Jetzt ist es umgekehrt. Scheitert eine Sicherung,
+  steht der Grund im Fenster.
+- **Zurückspielen:** Eine beschädigte Sicherung legt CTRL·DECK nicht mehr
+  lahm. Dein Anmeldepasswort bleibt beim Zurückspielen gültig; im Tresor gilt
+  das Master-Passwort von damals. Auch eine ältere Sicherung läuft sofort,
+  ohne Neustart.
+- **Termine:** Abgelaufene Ausweise und Dokumente bleiben sichtbar.
+- **Dokumente:** Bricht das Ver- oder Entschlüsseln ab, bleiben alle Dateien
+  lesbar, und erneutes Speichern holt den Rest nach. Die Vorschau führt keine
+  Skripte aus. Bearbeiten geht auch mit der Tastatur.
+- **Notizen:** Angefangener Text bleibt beim Wechsel in ein anderes Modul,
+  beim Sperren des Tresors und nach einer neuen Anmeldung erhalten. Vor dem
+  Neuladen fragt CTRL·DECK nach.
+- **Notizen:** Öffnen und Bearbeiten verändert Codeblöcke, Listennummern und
+  Unterstriche nicht mehr. Wurde eine Notiz in einem anderen Fenster geändert,
+  kommt vor dem Speichern eine Rückfrage.
+- **Tresor:** Er schließt sich am Ende der Sitzung und verlässlich nach
+  15 Minuten ohne Bedienung. Ein falscher Wiederherstellungsschlüssel wird
+  auch bei leerem Tresor abgewiesen. Vor dem Zurücksetzen steht da, wie viele
+  Notizen und Dokumente unlesbar würden.
+- **Oberfläche:** Klicks kurz nach einem Seitenwechsel gehen nicht mehr
+  verloren.
+- **Oberfläche:** Ist der Server nicht erreichbar, steht das deutlich da, und
+  CTRL·DECK verbindet sich von selbst wieder. Vorher wirkten Listen leer.
+- **Oberfläche:** Ein Fehler in einem Modul legt nicht mehr alles lahm, und
+  ein gescheitertes Speichern wird überall gemeldet.
+- **Telefon:** Die Seiten rollen in beiden Aussehen nicht mehr seitlich, und
+  alle Knöpfe sind erreichbar.
+- **Suche und Rückfragen:** Escape schließt immer nur das oberste Fenster.
+  Treffer in ausgeblendeten Modulen lassen sich öffnen.
+- **Verläufe:** Mehrere Ablesungen in einem Monat stehen nur einmal an der
+  Achse, und verglichen wird mit dem Vormonat.
+- **Wetter:** Es aktualisiert sich alle 15 Minuten von selbst.
+- **Sicherheit:** Andere Programme und Webseiten können CTRL·DECK auf
+  demselben Rechner nicht mehr mitlesen oder fernsteuern, und eine fremde
+  Seite kann dich nicht mehr aussperren. Gelöschtes bleibt nicht als Rest in
+  der Datenbankdatei.
+- **Anmeldung:** Nach `npm run passwort-neu` kommst du sofort wieder hinein.
+- **Serverbetrieb:** Ein erneuertes Zertifikat gilt ohne Neustart,
+  `TRUST_PROXY=true` wird verstanden, und die Anleitung fürs Handy im WLAN
+  stimmt.
 
 ## 0.4.1 — 30.10.2026
 

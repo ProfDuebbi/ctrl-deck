@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  hh, euro, parseBetrag, datumLabel, heuteLokal as heute,
+  hh, euro, alsEingabe, cent, datumLabel,
   type Schuld, type Zahlung, type Posten,
 } from "./api";
+import { useAktion } from "../../core/aktion";
+import { heuteLokal as heute, leseZahl } from "../../core/eingabe";
 import { useConfirm } from "../../core/ui";
 import { Icon } from "../../core/Icon";
 
 /** Eine Zeile im Verlauf — geliehen (+) oder zurueckgezahlt (−). */
 type Art = "leihe" | "rueck";
-interface Zeile { art: Art; id: number; datum: string; betrag: string; notiz: string | null }
+interface Zeile { art: Art; id: number; datum: string; betrag: number; notiz: string | null }
+/** Dieselbe Zeile im Eingabefeld: Der Betrag ist Text, damit man ihn leeren kann. */
+type ZeileForm = Omit<Zeile, "betrag"> & { betrag: string };
 
 const leeresFormular = () => ({ art: "rueck" as Art, datum: heute(), betrag: "", notiz: "" });
 
@@ -35,12 +39,13 @@ export function Schulden() {
   const [neu, setNeu] = useState({ person: "", gesamt: "", notiz: "" });
   const [form, setForm] = useState(leeresFormular());
   const [editKarte, setEditKarte] = useState<{ id: number; person: string; notiz: string } | null>(null);
-  const [editZeile, setEditZeile] = useState<Zeile | null>(null);
+  const [editZeile, setEditZeile] = useState<ZeileForm | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [zeilenError, setZeilenError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const flash = (m: string) => { setToast(m); setTimeout(() => setToast(null), 3500); };
+  const { laeuft, ausfuehren } = useAktion(flash);
 
   const laden = useCallback(() => hh.schulden().then(setListe), []);
   useEffect(() => { laden(); }, [laden]);
@@ -61,61 +66,64 @@ export function Schulden() {
   // Leihen und Rueckzahlungen stehen in einer gemeinsamen Zeitleiste — nur so
   // sieht man, ob nach der letzten Rate noch einmal etwas dazugekommen ist.
   const verlauf = useMemo<Zeile[]>(() => {
-    // Betrag als Text mit Komma: so steht er auch im Eingabefeld, wenn die
-    // Zeile bearbeitet wird — ein „200.5" waere dort ein Fremdkoerper.
-    const alsText = (n: number) => String(n).replace(".", ",");
     const zeilen: Zeile[] = [
-      ...posten.map((p) => ({ art: "leihe" as Art, id: p.id, datum: p.datum, betrag: alsText(p.betrag), notiz: p.notiz })),
-      ...zahlungen.map((z) => ({ art: "rueck" as Art, id: z.id, datum: z.datum, betrag: alsText(z.betrag), notiz: z.notiz })),
+      ...posten.map((p) => ({ art: "leihe" as Art, id: p.id, datum: p.datum, betrag: p.betrag, notiz: p.notiz })),
+      ...zahlungen.map((z) => ({ art: "rueck" as Art, id: z.id, datum: z.datum, betrag: z.betrag, notiz: z.notiz })),
     ];
     return zeilen.sort((a, b) => b.datum.localeCompare(a.datum) || b.id - a.id);
   }, [posten, zahlungen]);
 
-  const gesamtOffen = liste.filter((s) => !s.erledigt).reduce((s, x) => s + x.offen, 0);
-  const gesamtSchuld = liste.filter((s) => !s.erledigt).reduce((s, x) => s + x.gesamt, 0);
+  const gesamtOffen = cent(liste.filter((s) => !s.erledigt).reduce((s, x) => s + x.offen, 0));
+  const gesamtSchuld = cent(liste.filter((s) => !s.erledigt).reduce((s, x) => s + x.gesamt, 0));
 
   async function anlegen(e: React.FormEvent) {
     e.preventDefault();
     const person = neu.person.trim();
     if (!person) return setError("Bitte einen Namen angeben.");
-    const gesamt = parseBetrag(neu.gesamt);
+    const gesamt = leseZahl(neu.gesamt);
     if (!Number.isFinite(gesamt) || gesamt <= 0) return setError("Bitte eine Summe größer als 0 angeben.");
-    await hh.createSchuld({ person, gesamt, notiz: neu.notiz || null, datum: heute() });
-    setNeu({ person: "", gesamt: "", notiz: "" });
-    setError(null);
-    await laden();
-    flash(`„${person}" hinzugefügt.`);
+    await ausfuehren(async () => {
+      await hh.createSchuld({ person, gesamt, notiz: neu.notiz || null, datum: heute() });
+      setNeu({ person: "", gesamt: "", notiz: "" });
+      setError(null);
+      await laden();
+      flash(`„${person}" hinzugefügt.`);
+    });
   }
 
   /** Ein Eintrag im Verlauf: neue Leihe oder Rueckzahlung, je nach Umschalter. */
   async function eintragen(e: React.FormEvent) {
     e.preventDefault();
     if (offenId == null) return;
-    const betrag = parseBetrag(form.betrag);
+    const betrag = leseZahl(form.betrag);
     if (!Number.isFinite(betrag) || betrag <= 0) return setZeilenError("Bitte einen Betrag größer als 0 angeben.");
     const nutzlast = { datum: form.datum || heute(), betrag, notiz: form.notiz || null };
-    if (form.art === "leihe") await hh.addPosten(offenId, nutzlast);
-    else await hh.addZahlung(offenId, nutzlast);
-    setForm({ ...leeresFormular(), art: form.art });
-    setZeilenError(null);
-    await verlaufLaden(offenId);
-    await laden();
-    flash(form.art === "leihe" ? `${euro(betrag)} dazugekommen.` : `${euro(betrag)} verbucht.`);
+    await ausfuehren(async () => {
+      if (form.art === "leihe") await hh.addPosten(offenId, nutzlast);
+      else await hh.addZahlung(offenId, nutzlast);
+      setForm({ ...leeresFormular(), art: form.art });
+      setZeilenError(null);
+      await verlaufLaden(offenId);
+      await laden();
+      flash(form.art === "leihe" ? `${euro(betrag)} dazugekommen.` : `${euro(betrag)} verbucht.`);
+    });
   }
 
   async function zeileSpeichern(e: React.FormEvent) {
     e.preventDefault();
     if (!editZeile || offenId == null) return;
-    const betrag = parseBetrag(editZeile.betrag);
+    const betrag = leseZahl(editZeile.betrag);
     if (!Number.isFinite(betrag) || betrag <= 0) return setZeilenError("Bitte einen Betrag größer als 0 angeben.");
     const nutzlast = { datum: editZeile.datum || heute(), betrag, notiz: editZeile.notiz || null };
-    if (editZeile.art === "leihe") await hh.updatePosten(editZeile.id, nutzlast);
-    else await hh.updateZahlung(editZeile.id, nutzlast);
-    setEditZeile(null);
-    setZeilenError(null);
-    await verlaufLaden(offenId);
-    await laden();
-    flash("Eintrag geändert.");
+    await ausfuehren(async () => {
+      if (editZeile.art === "leihe") await hh.updatePosten(editZeile.id, nutzlast);
+      else await hh.updateZahlung(editZeile.id, nutzlast);
+      setEditZeile(null);
+      setZeilenError(null);
+      await verlaufLaden(offenId);
+      await laden();
+      flash("Eintrag geändert.");
+    });
   }
 
   async function zeileLoeschen(z: Zeile) {
@@ -123,16 +131,18 @@ export function Schulden() {
       title: z.art === "leihe" ? "Leihe löschen" : "Rückzahlung löschen",
       message:
         z.art === "leihe"
-          ? `${euro(parseBetrag(z.betrag))} vom ${datumLabel(z.datum)} entfernen? Die Summe des Eintrags sinkt entsprechend.`
-          : `${euro(parseBetrag(z.betrag))} vom ${datumLabel(z.datum)} wirklich entfernen?`,
+          ? `${euro(z.betrag)} vom ${datumLabel(z.datum)} entfernen? Die Summe des Eintrags sinkt entsprechend.`
+          : `${euro(z.betrag)} vom ${datumLabel(z.datum)} wirklich entfernen?`,
       confirmLabel: "Löschen", danger: true,
     });
     if (!ok) return;
-    if (z.art === "leihe") await hh.removePosten(z.id);
-    else await hh.removeZahlung(z.id);
-    if (editZeile?.art === z.art && editZeile.id === z.id) setEditZeile(null);
-    if (offenId != null) await verlaufLaden(offenId);
-    await laden();
+    await ausfuehren(async () => {
+      if (z.art === "leihe") await hh.removePosten(z.id);
+      else await hh.removeZahlung(z.id);
+      if (editZeile?.art === z.art && editZeile.id === z.id) setEditZeile(null);
+      if (offenId != null) await verlaufLaden(offenId);
+      await laden();
+    });
   }
 
   async function karteSpeichern(e: React.FormEvent) {
@@ -141,18 +151,22 @@ export function Schulden() {
     const person = editKarte.person.trim();
     if (!person) return setError("Bitte einen Namen angeben.");
     const s = liste.find((x) => x.id === editKarte.id);
-    await hh.updateSchuld(editKarte.id, {
-      person, notiz: editKarte.notiz || null, erledigt: s?.erledigt ?? 0,
+    await ausfuehren(async () => {
+      await hh.updateSchuld(editKarte.id, {
+        person, notiz: editKarte.notiz || null, erledigt: s?.erledigt ?? 0,
+      });
+      setEditKarte(null);
+      setError(null);
+      await laden();
+      flash("Eintrag geändert.");
     });
-    setEditKarte(null);
-    setError(null);
-    await laden();
-    flash("Eintrag geändert.");
   }
 
   async function erledigt(s: Schuld) {
-    await hh.updateSchuld(s.id, { person: s.person, notiz: s.notiz, erledigt: s.erledigt ? 0 : 1 });
-    await laden();
+    await ausfuehren(async () => {
+      await hh.updateSchuld(s.id, { person: s.person, notiz: s.notiz, erledigt: s.erledigt ? 0 : 1 });
+      await laden();
+    });
   }
 
   async function loeschen(s: Schuld) {
@@ -162,11 +176,13 @@ export function Schulden() {
       confirmLabel: "Löschen", danger: true,
     });
     if (!ok) return;
-    await hh.removeSchuld(s.id);
-    if (offenId === s.id) setOffenId(null);
-    if (editKarte?.id === s.id) setEditKarte(null);
-    await laden();
-    flash("Eintrag gelöscht.");
+    await ausfuehren(async () => {
+      await hh.removeSchuld(s.id);
+      if (offenId === s.id) setOffenId(null);
+      if (editKarte?.id === s.id) setEditKarte(null);
+      await laden();
+      flash("Eintrag gelöscht.");
+    });
   }
 
   return (
@@ -200,7 +216,7 @@ export function Schulden() {
                     className="wide" placeholder="Notiz" aria-label="Notiz" value={editKarte.notiz}
                     onChange={(e) => setEditKarte({ ...editKarte, notiz: e.target.value })}
                   />
-                  <button className="btn" type="submit">Speichern</button>
+                  <button className="btn" type="submit" disabled={laeuft}>Speichern</button>
                   <button className="btn ghost" type="button" onClick={() => { setEditKarte(null); setError(null); }}>
                     Abbrechen
                   </button>
@@ -226,11 +242,11 @@ export function Schulden() {
                     <button
                       className="icon-btn"
                       title={s.erledigt ? "Wieder öffnen" : "Als vollständig zurückgezahlt markieren"}
-                      onClick={() => erledigt(s)}
+                      onClick={() => erledigt(s)} disabled={laeuft}
                     >
                       {s.erledigt ? <Icon name="zurueckholen" /> : <Icon name="haken" />}
                     </button>
-                    <button className="icon-btn danger" title="Löschen" onClick={() => loeschen(s)}><Icon name="loeschen" /></button>
+                    <button className="icon-btn danger" title="Löschen" onClick={() => loeschen(s)} disabled={laeuft}><Icon name="loeschen" /></button>
                   </div>
                 </>
               )}
@@ -273,7 +289,7 @@ export function Schulden() {
                     className="wide" placeholder="Notiz" aria-label="Notiz" value={form.notiz}
                     onChange={(e) => setForm({ ...form, notiz: e.target.value })}
                   />
-                  <button className="btn" type="submit">
+                  <button className="btn" type="submit" disabled={laeuft}>
                     <Icon name="plus" /> {form.art === "leihe" ? "Leihe" : "Rückzahlung"}
                   </button>
                 </form>
@@ -298,7 +314,7 @@ export function Schulden() {
                               className="wide" placeholder="Notiz" aria-label="Notiz" value={editZeile.notiz ?? ""}
                               onChange={(e) => setEditZeile({ ...editZeile, notiz: e.target.value })}
                             />
-                            <button className="btn" type="submit">Speichern</button>
+                            <button className="btn" type="submit" disabled={laeuft}>Speichern</button>
                             <button className="btn ghost" type="button" onClick={() => { setEditZeile(null); setZeilenError(null); }}>
                               Abbrechen
                             </button>
@@ -310,14 +326,14 @@ export function Schulden() {
                       <li key={`${z.art}-${z.id}`}>
                         <span className="zahl-datum">{datumLabel(z.datum)}</span>
                         <span className={`zahl-betrag ${z.art}`} title={z.art === "leihe" ? "geliehen" : "zurückgezahlt"}>
-                          {z.art === "leihe" ? "+" : "−"} {euro(parseBetrag(z.betrag))}
+                          {z.art === "leihe" ? "+" : "−"} {euro(z.betrag)}
                         </span>
                         <span className="zahl-notiz">{z.notiz}</span>
                         <span className="cell-actions">
-                          <button className="icon-btn" title="Bearbeiten" onClick={() => { setEditZeile(z); setZeilenError(null); }}>
+                          <button className="icon-btn" title="Bearbeiten" onClick={() => { setEditZeile({ ...z, betrag: alsEingabe(z.betrag) }); setZeilenError(null); }}>
                             <Icon name="bearbeiten" />
                           </button>
-                          <button className="icon-btn danger" title="Entfernen" onClick={() => zeileLoeschen(z)}>
+                          <button className="icon-btn danger" title="Entfernen" onClick={() => zeileLoeschen(z)} disabled={laeuft}>
                             <Icon name="loeschen" />
                           </button>
                         </span>
@@ -337,7 +353,7 @@ export function Schulden() {
         <input placeholder="Name" value={neu.person} onChange={(e) => { setNeu({ ...neu, person: e.target.value }); setError(null); }} style={{ minWidth: 150 }} />
         <input placeholder="Geliehene Summe €" value={neu.gesamt} onChange={(e) => { setNeu({ ...neu, gesamt: e.target.value }); setError(null); }} style={{ maxWidth: 150 }} inputMode="decimal" />
         <input className="wide" placeholder="Notiz" value={neu.notiz} onChange={(e) => setNeu({ ...neu, notiz: e.target.value })} />
-        <button className="btn" type="submit"><Icon name="plus" /> Hinzufügen</button>
+        <button className="btn" type="submit" disabled={laeuft}><Icon name="plus" /> Hinzufügen</button>
       </form>
       {error && <div className="form-error" role="alert"><Icon name="warnung" /> {error}</div>}
 

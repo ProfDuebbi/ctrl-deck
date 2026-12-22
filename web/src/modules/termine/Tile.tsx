@@ -17,7 +17,7 @@ export function Tile() {
   if (!d) return <div className="tile-note">lädt…</div>;
 
   return (
-    <div className="tile-body">
+    <div className="tile-stats">
       <div className="tile-stat">
         <span className={`tile-num ${d.heute > 0 ? "" : "leer"}`}>{d.heute}</span>
         <span className="tile-lbl">heute</span>

@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
+import { Sammler } from "./sammler";
+import { useVerbindung } from "./verbindung";
 
 /**
  * Aussehen des Kopfbereichs auf der Startseite.
@@ -62,26 +64,37 @@ export const kopfApi = {
  * die eine die andere kennt — deshalb ein winziger geteilter Speicher statt
  * eines Zustands, der durch die halbe App gereicht wird.
  */
-let gemerkt: Kopf | null = null;
+let geladen = false;
 const horcher = new Set<(k: Kopf) => void>();
 
-export function kopfSetzen(neu: Kopf): void {
-  gemerkt = neu;
-  for (const h of horcher) h(neu);
-}
+const sammler = new Sammler<Kopf>(
+  KOPF_VORGABE,
+  kopfApi.setzen,
+  (stand) => { for (const h of horcher) h(stand); },
+  // Kurz genug, um nicht aufzufallen; lang genug, dass aus einem Reglerzug
+  // eine Anfrage wird und nicht dreissig.
+  250
+);
+
+/** Sofort sichtbar, kurz darauf gespeichert. Scheitert das, gilt der alte Stand. */
+export const kopfAendern = (teil: Partial<Kopf>): Promise<void> => sammler.aendern(teil);
 
 export function useKopf(): Kopf {
-  const [kopf, setKopf] = useState<Kopf>(gemerkt ?? KOPF_VORGABE);
+  const [kopf, setKopf] = useState<Kopf>(sammler.stand);
+  const { rueckkehr } = useVerbindung();
 
   useEffect(() => {
     horcher.add(setKopf);
-    if (!gemerkt) {
-      kopfApi.lesen()
-        .then(kopfSetzen)
-        .catch(() => { /* Vorgabe steht ja schon da */ });
-    }
+    setKopf(sammler.stand);
     return () => { horcher.delete(setKopf); };
   }, []);
+
+  useEffect(() => {
+    if (geladen) return;
+    kopfApi.lesen()
+      .then((k) => { geladen = true; sammler.vomServer(k); })
+      .catch(() => { /* Vorgabe steht ja schon da */ });
+  }, [rueckkehr]);
 
   return kopf;
 }

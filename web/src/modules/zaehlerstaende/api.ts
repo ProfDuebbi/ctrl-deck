@@ -65,6 +65,45 @@ export function daysBetween(a: string, b: string): number {
   return Math.max(1, Math.round((+new Date(b) - +new Date(a)) / 864e5));
 }
 
+export interface Abschnitt {
+  tage: number;
+  /** `null` nach einem Zählertausch: Der neue zählt von vorn. */
+  verbrauch: number | null;
+}
+
+/**
+ * Der Verbrauch von Ablesung zu Ablesung (aufsteigend sortiert hereingeben).
+ *
+ * Ein Zaehler laeuft nur vorwaerts. Steht der zweite Stand unter dem ersten,
+ * wurde er getauscht, und was dazwischen verbraucht wurde, weiss niemand. Der
+ * Server rechnet genauso (`server/src/modules/zaehlerstaende.ts`).
+ */
+export function abschnitte(ablesungen: Pick<Reading, "datum" | "stand">[]): Abschnitt[] {
+  return ablesungen.slice(1).map((r, i) => {
+    const delta = r.stand - ablesungen[i].stand;
+    return { tage: daysBetween(ablesungen[i].datum, r.datum), verbrauch: delta < 0 ? null : delta };
+  });
+}
+
+/**
+ * Schnitt je Tag ueber alle Abschnitte, deren Verbrauch bekannt ist.
+ *
+ * Abschnittsweise und nicht „letzter minus erster Stand": Ueber einen
+ * Zaehlertausch hinweg kam so ein negativer Verbrauch heraus und daraus ein
+ * Guthaben, das es nie gab.
+ */
+export function schnittJeTag(ablesungen: Pick<Reading, "datum" | "stand">[]): number | null {
+  let [summe, tage, bekannt] = [0, 0, 0];
+  abschnitte(ablesungen).forEach((a, i) => {
+    if (a.verbrauch === null) return;
+    summe += a.verbrauch;
+    // Zwei Ablesungen am selben Tag machen die Spanne nicht laenger.
+    if (ablesungen[i].datum !== ablesungen[i + 1].datum) tage += a.tage;
+    bekannt++;
+  });
+  return bekannt > 0 ? summe / Math.max(1, tage) : null;
+}
+
 export const euro = (n: number) =>
   n.toLocaleString("de-DE", { style: "currency", currency: "EUR" });
 

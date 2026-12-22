@@ -8,9 +8,11 @@ import {
   neuerDatenschluessel,
   neuesSalz,
   passwortSchluessel,
+  schluesselAusText,
   verschluesseln,
   verschluesselnBytes,
 } from "./crypto";
+import { dateiAnfrage } from "./dateien";
 import type { Kategorie } from "./vorlagen";
 
 const base = "/tresor";
@@ -23,6 +25,8 @@ export interface TresorMeta {
   iter: number;
   salt: string;
   wrapped: string;
+  /** Bekannter Text als Chiffrat; fehlt bei Tresoren von frueher. */
+  probe?: string;
   created_at: string;
   changed_at: string;
 }
@@ -99,14 +103,80 @@ export const tr = {
   zuruecksetzen: () => api(`${base}/`, { method: "DELETE" }),
 };
 
+// --- Gehoert dieser Schluessel hierher? -----------------------------------
+
+const PROBE_TEXT = "ctrl-deck-tresor";
+
+const passt = (key: CryptoKey, chiffrat: string): Promise<boolean> =>
+  entschluesseln(key, chiffrat).then(() => true, () => false);
+
+/** Was ausserhalb des Tresors mit demselben Schluessel verschlossen ist. */
+export interface Anderswo {
+  /** Je Eintrag ein Chiffrat, der Titel. Den Papierkorb eingeschlossen. */
+  notizen: string[];
+  dokumente: string[];
+}
+
+export async function verschluesseltesAnderswo(): Promise<Anderswo> {
+  const hole = async (pfad: string) => {
+    const [bestand, papierkorb] = await Promise.all(
+      [pfad, `${pfad}?papierkorb=1`].map((p) => api<{ titel: string; verschluesselt: number }[]>(p))
+    );
+    return [...bestand, ...papierkorb].filter((z) => z.verschluesselt).map((z) => z.titel);
+  };
+  const [notizen, dokumente] = await Promise.all([hole("/notizen"), hole("/dokumente")]);
+  return { notizen, dokumente };
+}
+
+/**
+ * Prueft einen Schluessel, der nicht aus dem Passwort kam. Dort erledigt das
+ * die Pruefsumme beim Auswickeln; ein eingetippter Wiederherstellungsschluessel
+ * ist dagegen erst einmal nur ein Haufen Bytes.
+ *
+ * „ungewiss" heisst: Es gibt keine Probe und nichts Verschluesseltes. Das darf
+ * nicht als „passt" durchgehen — ein Schluessel mit Tippfehler oeffnete sonst
+ * den leeren Tresor, und mit dem naechsten Passwortwechsel waere er der
+ * Schluessel, waehrend der ausgedruckte nicht mehr gilt.
+ */
+export async function schluesselPruefen(
+  key: CryptoKey, meta: TresorMeta
+): Promise<"passt" | "passt-nicht" | "ungewiss"> {
+  if (meta.probe) return (await passt(key, meta.probe)) ? "passt" : "passt-nicht";
+  const [eintraege, anderswo] = await Promise.all([tr.liste(), verschluesseltesAnderswo()]);
+  const proben = [...eintraege.map((e) => e.titel), ...anderswo.notizen, ...anderswo.dokumente];
+  if (proben.length === 0) return "ungewiss";
+  // Ein Treffer genuegt: Einzelne koennen von einem frueheren Tresor stammen.
+  for (const chiffrat of proben) if (await passt(key, chiffrat)) return "passt";
+  return "passt-nicht";
+}
+
+/** Traegt die Probe bei einem Tresor von frueher nach. Gelingt es nicht, eben beim naechsten Mal. */
+async function probeNachtragen(key: CryptoKey, meta: TresorMeta): Promise<void> {
+  if (meta.probe) return;
+  try {
+    const probe = await verschluesseln(key, PROBE_TEXT);
+    await api(`${base}/probe`, { method: "PUT", body: JSON.stringify({ probe, bisher: meta.salt }) });
+  } catch {
+    /* siehe oben */
+  }
+}
+
+/** Der Stand vom Server, nicht der von vorhin: In einem anderen Fenster kann
+ *  der Tresor inzwischen ein neues Passwort haben oder ein anderer sein. */
+async function aktuelleMeta(): Promise<TresorMeta> {
+  const { meta } = await tr.meta();
+  if (!meta) throw new Error("Der Tresor ist nicht mehr eingerichtet. Lade die Seite bitte neu.");
+  return meta;
+}
+
 // --- Einrichten, entsperren, Passwort wechseln ----------------------------
 
 /**
  * Ersteinrichtung: Datenschluessel wuerfeln, mit dem Passwort einwickeln,
- * das Paeckchen ablegen. Zurueck kommt der offene Schluessel — der Aufrufer
- * zeigt daraus den Wiederherstellungsschluessel an.
+ * das Paeckchen ablegen. Zurueck kommt auch der offene Schluessel — der
+ * Aufrufer zeigt daraus den Wiederherstellungsschluessel an.
  */
-export async function tresorEinrichten(passwort: string): Promise<CryptoKey> {
+export async function tresorEinrichten(passwort: string): Promise<{ dek: CryptoKey; meta: TresorMeta }> {
   const salt = neuesSalz();
   const kek = await passwortSchluessel(passwort, salt, KDF_ITERATIONEN);
   const dek = await neuerDatenschluessel();
@@ -116,15 +186,41 @@ export async function tresorEinrichten(passwort: string): Promise<CryptoKey> {
     iter: KDF_ITERATIONEN,
     salt,
     wrapped: await einwickeln(dek, kek),
+    probe: await verschluesseln(dek, PROBE_TEXT),
   };
-  await api(`${base}/init`, { method: "POST", body: JSON.stringify({ meta }) });
+  const res = await api<{ meta: TresorMeta }>(`${base}/init`, {
+    method: "POST",
+    body: JSON.stringify({ meta }),
+  });
+  return { dek, meta: res.meta };
+}
+
+/** Wirft mit einem Satz fuer den Menschen, wenn das Passwort nicht passt. */
+export async function tresorOeffnen(passwort: string): Promise<CryptoKey> {
+  const meta = await aktuelleMeta();
+  const kek = await passwortSchluessel(passwort, meta.salt, meta.iter);
+  const dek = await auswickeln(meta.wrapped, kek).catch(() => {
+    // Beim Auswickeln wirft der Browser ohne Grundangabe — das ist richtig so.
+    throw new Error("Das Passwort stimmt nicht.");
+  });
+  void probeNachtragen(dek, meta);
   return dek;
 }
 
-/** Wirft, wenn das Passwort nicht passt (die GCM-Pruefsumme schlaegt an). */
-export async function tresorOeffnen(passwort: string, meta: TresorMeta): Promise<CryptoKey> {
-  const kek = await passwortSchluessel(passwort, meta.salt, meta.iter);
-  return auswickeln(meta.wrapped, kek);
+/** Mit dem ausgedruckten Schluessel. Wirft, wenn er nicht passt oder sich das nicht feststellen laesst. */
+export async function mitSchluesselOeffnen(text: string): Promise<CryptoKey> {
+  const key = await schluesselAusText(text);
+  const meta = await aktuelleMeta();
+  const urteil = await schluesselPruefen(key, meta);
+  if (urteil === "passt-nicht") throw new Error("Dieser Schlüssel gehört nicht zu diesem Tresor.");
+  if (urteil === "ungewiss")
+    throw new Error(
+      "Ob dieser Schlüssel stimmt, lässt sich nicht prüfen: Im Tresor, in den Notizen und in den " +
+      "Dokumenten liegt nichts Verschlüsseltes. Deshalb bleibt der Tresor zu. Ist das Passwort weg, " +
+      "kannst du ihn ohne Verlust zurücksetzen."
+    );
+  void probeNachtragen(key, meta);
+  return key;
 }
 
 /** Neues Passwort: derselbe Datenschluessel, nur neu eingewickelt. */
@@ -133,6 +229,14 @@ export async function passwortAendern(
   neuesPasswort: string,
   bisher: TresorMeta
 ): Promise<TresorMeta> {
+  // Ein fremder Schluessel wuerde hier dauerhaft zum Schluessel des Tresors,
+  // und alles Vorhandene waere nicht mehr zu oeffnen. Moeglich ist das, wenn
+  // waehrend des Offenstehens eine Sicherung zurueckgespielt wurde.
+  if ((await schluesselPruefen(dek, await aktuelleMeta())) === "passt-nicht")
+    throw new Error(
+      "Der offene Schlüssel gehört nicht zu diesem Tresor. Das Passwort wurde nicht geändert. " +
+      "Sperr den Tresor und schließ ihn neu auf."
+    );
   const salt = neuesSalz();
   const kek = await passwortSchluessel(neuesPasswort, salt, KDF_ITERATIONEN);
   const meta = {
@@ -141,6 +245,7 @@ export async function passwortAendern(
     iter: KDF_ITERATIONEN,
     salt,
     wrapped: await einwickeln(dek, kek),
+    probe: await verschluesseln(dek, PROBE_TEXT),
   };
   const res = await api<{ meta: TresorMeta }>(`${base}/passwort`, {
     method: "PUT",
@@ -242,7 +347,7 @@ export async function anhangHochladen(key: CryptoKey, eintragId: number, datei: 
     key,
     JSON.stringify({ n: datei.name, t: datei.type || "application/octet-stream" })
   );
-  const res = await fetch(`/api${base}/${eintragId}/dateien`, {
+  await dateiAnfrage(`${base}/${eintragId}/dateien`, "Der Anhang ließ sich nicht speichern.", {
     method: "POST",
     headers: {
       "Content-Type": "application/octet-stream",
@@ -251,15 +356,22 @@ export async function anhangHochladen(key: CryptoKey, eintragId: number, datei: 
     },
     body: paket as BodyInit,
   });
-  if (!res.ok) throw new Error((await res.json().catch(() => null))?.error ?? "Upload fehlgeschlagen");
 }
 
-/** Holt den Anhang und gibt ihn entschluesselt als Blob zurueck. */
+/**
+ * Holt den Anhang und gibt ihn entschluesselt als Blob zurueck.
+ *
+ * Bewusst ohne seinen eigentlichen Typ: Der Blob gehoert zum Ursprung dieser
+ * Seite, und eine HTML- oder SVG-Datei liefe in einem eigenen Tab mit allen
+ * Rechten der Anwendung. Zum Speichern reichen die Bytes und der Name.
+ */
 export async function anhangHolen(key: CryptoKey, anhang: Anhang): Promise<Blob> {
-  const res = await fetch(`/api${base}/dateien/${anhang.id}`);
-  if (!res.ok) throw new Error("Anhang nicht gefunden");
-  const klar = await entschluesselnBytes(key, await res.arrayBuffer());
-  return new Blob([klar], { type: anhang.typ });
+  const res = await dateiAnfrage(`${base}/dateien/${anhang.id}`, "Der Anhang ließ sich nicht laden.");
+  const inhalt = await res.arrayBuffer();
+  const klar = await entschluesselnBytes(key, inhalt).catch(() => {
+    throw new Error("Der Anhang ist beschädigt oder gehört zu einem anderen Schlüssel.");
+  });
+  return new Blob([klar], { type: "application/octet-stream" });
 }
 
 export function groesseText(bytes: number): string {

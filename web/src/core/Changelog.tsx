@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
 import { Icon } from "./Icon";
+import { useVerbindung } from "./verbindung";
 
 /**
  * WAS IST NEU — die Änderungsliste des Programms.
@@ -15,11 +16,12 @@ interface Fassung { version: string; datum: string | null; gruppen: Gruppe[]; ne
 
 export function useChangelogNeu(): number {
   const [neu, setNeu] = useState(0);
+  const { rueckkehr } = useVerbindung();
   useEffect(() => {
     api<{ neu: number }>("/changelog/status")
       .then((a) => setNeu(a.neu))
       .catch(() => setNeu(0));
-  }, []);
+  }, [rueckkehr]);
   return neu;
 }
 

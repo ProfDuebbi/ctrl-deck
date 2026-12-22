@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon, type IconName } from "../../core/Icon";
 import { Modal } from "../../core/ui";
-import { alsHtml, sichereAdresse } from "./markdown";
-import { nachMarkdown } from "./nachMarkdown";
+import { alsHtml, maskiere, sichereAdresse } from "./markdown";
+import { merkeHerkunft, nachMarkdown, type Herkunft } from "./nachMarkdown";
 
 /**
  * Der Editor: Was hier steht, sieht aus wie die fertige Notiz.
@@ -48,6 +48,10 @@ export function Editor({
   const [linkOffen, setLinkOffen] = useState(false);
   const [linkZiel, setLinkZiel] = useState("https://");
   const gemerkteAuswahl = useRef<Range | null>(null);
+  /** Woher die Bloecke im Feld kamen — damit Unveraendertes unveraendert bleibt. */
+  const herkunft = useRef<Herkunft | null>(null);
+  /** Listenpunkte, deren Nummer aus dem Quelltext stammt. */
+  const feste = useRef(new WeakSet<Element>());
   const speichernRef = useRef(onSpeichern);
   speichernRef.current = onSpeichern;
 
@@ -57,6 +61,8 @@ export function Editor({
     const el = feld.current;
     if (!el) return;
     el.innerHTML = alsHtml(start);
+    for (const li of Array.from(el.querySelectorAll("li[value]"))) feste.current.add(li);
+    herkunft.current = merkeHerkunft(start, el);
     // Ohne diese Ansage baut Chrome bei jedem Absatz ein <div>. Das ist zwar
     // uebersetzbar, aber <p> ist das, was auch die Ansicht setzt.
     try { document.execCommand("defaultParagraphSeparator", false, "p"); } catch { /* egal */ }
@@ -98,6 +104,9 @@ export function Editor({
       if (!kasten.closest("li")) kasten.remove();
 
     for (const li of Array.from(el.querySelectorAll("li"))) {
+      // Bei Enter kopiert der Browser den Punkt samt seiner festen Nummer —
+      // der neue soll weiterzaehlen und nicht noch einmal „24." heissen.
+      if (li.hasAttribute("value") && !feste.current.has(li)) li.removeAttribute("value");
       const kasten = li.querySelector<HTMLInputElement>('input[type="checkbox"]');
       if (!kasten) { delete li.dataset.haken; li.classList.remove("nz-haken", "an"); continue; }
       li.classList.add("nz-haken");
@@ -114,7 +123,7 @@ export function Editor({
     const el = feld.current;
     if (!el) return;
     aufraeumen(el);
-    onChange(nachMarkdown(el));
+    onChange(nachMarkdown(el, herkunft.current));
   }, [onChange]);
 
   // --- Wo steht die Schreibmarke gerade? ---------------------------------
@@ -313,6 +322,7 @@ export function Editor({
       const neuer = document.createElement("li");
       neuer.className = "nz-haken";
       neuer.dataset.haken = "0";
+      if (li.dataset.einzug) neuer.dataset.einzug = li.dataset.einzug;
       neuer.appendChild(neuesKaestchen());
       li.after(neuer);
       marke(neuer);
@@ -329,7 +339,8 @@ export function Editor({
   };
 
   const linkSetzen = () => {
-    const ziel = sichereAdresse(linkZiel.trim());
+    // Ein Leerzeichen in der Adresse beendete den Link beim naechsten Lesen.
+    const ziel = sichereAdresse(linkZiel.trim().replace(/\s/g, "%20"));
     setLinkOffen(false);
     if (!ziel) return;
     const el = feld.current;
@@ -341,7 +352,8 @@ export function Editor({
     auswahl?.addRange(bereich);
     if (bereich.collapsed) {
       // Ohne Markierung: die Adresse selbst als Text einsetzen.
-      document.execCommand("insertHTML", false, `<a href="${ziel}">${ziel}</a>`);
+      const text = maskiere(ziel);
+      document.execCommand("insertHTML", false, `<a href="${text}">${text}</a>`);
     } else {
       document.execCommand("createLink", false, ziel);
     }

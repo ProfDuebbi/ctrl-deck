@@ -65,12 +65,17 @@ export class LibsqlTreiber implements Treiber {
     this.bezeichnung = bezeichnung;
   }
 
-  /** Klammer, falls wir in einer stecken — sonst die normale Verbindung. */
-  private async ziel(): Promise<LibsqlAusfuehrer> {
+  /**
+   * An die Klammer, falls wir in einer stecken — sonst an die normale
+   * Verbindung, sobald keine fremde Transaktion mehr laeuft. Zwischen dieser
+   * Pruefung und dem Abschicken steht absichtlich kein `await` (Begruendung in
+   * `sqlite.ts` bei `anDerReihe`).
+   */
+  private async fuehreAus(sql: string, werte: Wert[]): Promise<LibsqlErgebnis> {
     const drin = offeneKlammer.getStore();
-    if (drin) return drin;
+    if (drin) return drin.execute({ sql, args: werte });
     while (this.laufend) await this.laufend;
-    return this.klient;
+    return this.klient.execute({ sql, args: werte });
   }
 
   /**
@@ -93,8 +98,7 @@ export class LibsqlTreiber implements Treiber {
   }
 
   async alle<T = Zeile>(sql: string, werte: Wert[] = []): Promise<T[]> {
-    const ziel = await this.ziel();
-    return this.formen<T>(await ziel.execute({ sql, args: werte }));
+    return this.formen<T>(await this.fuehreAus(sql, werte));
   }
 
   async eine<T = Zeile>(sql: string, werte: Wert[] = []): Promise<T | undefined> {
@@ -102,8 +106,7 @@ export class LibsqlTreiber implements Treiber {
   }
 
   async schreibe(sql: string, werte: Wert[] = []): Promise<Ergebnis> {
-    const ziel = await this.ziel();
-    const r = await ziel.execute({ sql, args: werte });
+    const r = await this.fuehreAus(sql, werte);
     return { id: Number(r.lastInsertRowid ?? 0), zeilen: Number(r.rowsAffected ?? 0) };
   }
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { hh, euro, MONATE, type JahrRow, type JahrDetail } from "./api";
+import { hh, cent, euro, MONATE, type JahrRow, type JahrDetail } from "./api";
 
 /** Jahresübersicht wie im alten Sheet — Monatszeilen plus Jahresvergleich. */
 export function Jahresbericht() {
@@ -86,9 +86,17 @@ export function Jahresbericht() {
                   <td>{MONATE[m.monat - 1]}</td>
                   <td className="buch-betrag eingang">{euro(m.eingang)}</td>
                   <td className="buch-betrag ausgang">{euro(m.ausgang)}</td>
-                  <td className={m.eingang - m.ausgang < 0 ? "hh-minus" : ""}>{euro(m.eingang - m.ausgang)}</td>
+                  <td className={cent(m.eingang - m.ausgang) < 0 ? "hh-minus" : ""}>{euro(m.eingang - m.ausgang)}</td>
                 </tr>
               ))}
+              {detail?.uebertrag && (
+                <tr>
+                  <td>Altbestand</td>
+                  <td className="buch-betrag eingang">{euro(detail.uebertrag.eingang)}</td>
+                  <td className="buch-betrag ausgang">{euro(detail.uebertrag.ausgang)}</td>
+                  <td className={detail.uebertrag.eingang < detail.uebertrag.ausgang ? "hh-minus" : ""}>{euro(detail.uebertrag.eingang - detail.uebertrag.ausgang)}</td>
+                </tr>
+              )}
               {detail && (
                 <tr className="summen-zeile">
                   <td><strong>Summe {gewaehlt}</strong></td>

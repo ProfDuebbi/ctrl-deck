@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { fehlerSatz, useAktion } from "../../core/aktion";
+import { NichtAngemeldet } from "../../core/api";
 import { Icon } from "../../core/Icon";
 import { useConfirm } from "../../core/ui";
 import { Einrichten, Entsperren, PasswortWechseln, SchluesselAnzeige } from "./Schloss";
 import { wiederherstellungsSchluessel } from "./crypto";
+import { machFach } from "./entwurfsfach";
+import { LadeFehler } from "./LadeFehler";
 import { holeSchluessel, sperren, useEntsperrt } from "./vault";
 import { FRIST_SEKUNDEN, kopiereFluechtig, zwischenablageLeeren } from "./zwischenablage";
 import { aktualisiereStatus } from "./statusStore";
@@ -45,14 +49,13 @@ type Formular = ReturnType<typeof leeresFormular>;
 /**
  * Angefangene, noch nicht gespeicherte Eingabe.
  *
- * Sie liegt bewusst AUSSERHALB der Komponente: Wenn die Leerlaufsperre
- * zuschlaegt oder man kurz in ein anderes Modul wechselt, wird die Ansicht
- * ausgehaengt — und mit ihr waere die halb getippte Nummer weg gewesen, ohne
- * Warnung, ohne Weg zurueck. Nur im Arbeitsspeicher, nie im localStorage: ein
- * Entwurf enthaelt Klartext.
+ * Sie liegt ausserhalb der Komponente, damit weder Leerlaufsperre noch Modul-
+ * wechsel eine halb getippte Nummer verschlucken. Sperrt der Tresor, wird sie
+ * mit verschlossen (siehe `entwurfsfach.ts`) — hier ist immer alles vertraulich.
  */
-let entwurf: { form: Formular; editId: number | null } | null = null;
-const entwurfLeer = (f: Formular) => !f.titel && !f.wert && !f.notiz && !f.ablauf;
+const fach = machFach<{ form: Formular; editId: number | null }>(() => "verschliessen");
+const LEER = leeresFormular();
+const istLeer = (f: Formular) => (Object.keys(LEER) as (keyof Formular)[]).every((k) => f[k] === LEER[k]);
 
 /** Feste Punktzahl — die echte Laenge ist selbst schon eine Auskunft. */
 const MASKE = "•".repeat(12);
@@ -72,13 +75,14 @@ function ablaufText(tage: number): string {
 // --- Ein Eintrag in der Liste --------------------------------------------
 
 function EintragZeile({
-  e, onBearbeiten, onLoeschen, onAnhang, onAnhangWeg, beschaeftigt, fehler,
+  e, onBearbeiten, onLoeschen, onAnhang, onAnhangWeg, onFehler, beschaeftigt, fehler,
 }: {
   e: Eintrag;
   onBearbeiten: (e: Eintrag) => void;
   onLoeschen: (e: Eintrag) => void;
   onAnhang: (e: Eintrag, datei: File) => void;
   onAnhangWeg: (a: Anhang) => void;
+  onFehler: (e: Eintrag, text: string) => void;
   beschaeftigt: boolean;
   /** Fehler, der zu DIESER Zeile gehoert (z. B. ein gescheiterter Anhang). */
   fehler: string | null;
@@ -125,7 +129,13 @@ function EintragZeile({
   async function herunterladen(a: Anhang) {
     const key = holeSchluessel();
     if (!key) return;
-    const blob = await anhangHolen(key, a);
+    let blob: Blob;
+    try {
+      blob = await anhangHolen(key, a);
+    } catch (err) {
+      if (err instanceof NichtAngemeldet) return;
+      return onFehler(e, `„${a.name}": ${err instanceof TypeError ? "Der Server antwortet nicht." : fehlerSatz(err)}`);
+    }
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -219,7 +229,7 @@ function EintragZeile({
         <ul className="tresor-anhaenge">
           {e.dateien.map((a) => (
             <li key={a.id}>
-              <button className="tresor-anhang" onClick={() => herunterladen(a)} title="Entschlüsseln und öffnen">
+              <button className="tresor-anhang" onClick={() => herunterladen(a)} title="Entschlüsseln und herunterladen">
                 <Icon name="dokument" /> {a.name}
                 <span className="tresor-anhang-groesse">{groesseText(a.groesse)}</span>
               </button>
@@ -252,25 +262,32 @@ function Inhalt({
 }: { meta: TresorMeta; onMeta: (m: TresorMeta) => void; notentsperrt: boolean }) {
   const confirm = useConfirm();
   const [liste, setListe] = useState<Eintrag[] | null>(null);
-  // Angefangene Eingabe ueberlebt Sperre und Modulwechsel (siehe `entwurf`).
-  const [form, setForm] = useState<Formular>(() => entwurf?.form ?? leeresFormular());
-  const [editId, setEditId] = useState<number | null>(() => entwurf?.editId ?? null);
+  const [ladeFehler, setLadeFehler] = useState(false);
+  const entwurf = fach.useStand().inhalt;
+  const form = entwurf?.form ?? LEER;
+  const editId = entwurf?.editId ?? null;
   const [zeilenFehler, setZeilenFehler] = useState<{ id: number; text: string } | null>(null);
   const [fehler, setFehler] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [suche, setSuche] = useState("");
-  const [beschaeftigt, setBeschaeftigt] = useState(false);
   const [pwWechsel, setPwWechsel] = useState(false);
   const [recovery, setRecovery] = useState<string | null>(null);
   const titelFeld = useRef<HTMLInputElement>(null);
   const sucheFeld = useRef<HTMLInputElement>(null);
 
   const flash = (m: string) => { setToast(m); setTimeout(() => setToast(null), 3500); };
+  const { laeuft: speichert, ausfuehren: imFormular } = useAktion(setFehler);
+  const { laeuft: beschaeftigt, ausfuehren } = useAktion(flash);
 
   const laden = useCallback(async () => {
     const key = holeSchluessel();
     if (!key) return;
-    setListe(await eintraegeLaden(key));
+    try {
+      setListe(await eintraegeLaden(key));
+      setLadeFehler(false);
+    } catch {
+      setLadeFehler(true);
+    }
     aktualisiereStatus();
   }, []);
 
@@ -302,10 +319,14 @@ function Inhalt({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Entwurf mitschreiben, damit ein Aushängen der Ansicht nichts verschluckt.
-  useEffect(() => {
-    entwurf = entwurfLeer(form) && editId === null ? null : { form, editId };
-  }, [form, editId]);
+  /** Aus dem Fach gelesen und nicht aus dem Bild: Zwei Tasten koennen zwischen zwei Bildern liegen. */
+  function upd(patch: Partial<Formular>) {
+    const alt = fach.lies().inhalt;
+    const neu = { ...(alt?.form ?? LEER), ...patch };
+    const id = alt?.editId ?? null;
+    fach.lege(id === null && istLeer(neu) ? null : { form: neu, editId: id });
+    setFehler(null);
+  }
 
   const v = vorlage(form.vorlage);
   const pruefung: Pruefergebnis | null = useMemo(
@@ -336,23 +357,16 @@ function Inhalt({
       .filter(([, l]) => l.length > 0);
   }, [gefiltert]);
 
-  function upd(patch: Partial<Formular>) {
-    setForm((f) => ({ ...f, ...patch }));
-    setFehler(null);
-  }
-
   /** Vorlage gewechselt: Bezeichnung und Rubrik mitziehen, wenn nichts Eigenes drinsteht. */
   function vorlageWechseln(id: string) {
     const neu = vorlage(id);
     const alt = vorlage(form.vorlage);
     const titelBehalten = form.titel && form.titel !== alt.bezeichnung;
-    setForm((f) => ({
-      ...f,
+    upd({
       vorlage: id,
-      titel: titelBehalten ? f.titel : neu.bezeichnung,
+      titel: titelBehalten ? form.titel : neu.bezeichnung,
       kategorie: neu.kategorie,
-    }));
-    setFehler(null);
+    });
   }
 
   async function submit(ev: React.FormEvent) {
@@ -374,32 +388,34 @@ function Inhalt({
       vorwarn_tage: Number(form.vorwarn_tage) || 60,
     };
 
-    setBeschaeftigt(true);
-    try {
-      if (editId != null) await eintragSpeichern(key, editId, eingabe);
-      else await eintragAnlegen(key, eingabe);
-      setForm(leeresFormular());
-      setEditId(null);
+    setFehler(null);
+    await imFormular(async () => {
+      const gesendet = fach.lies().inhalt;
+      let id = editId;
+      if (id != null) await eintragSpeichern(key, id, eingabe);
+      else id = await eintragAnlegen(key, eingabe);
+      const jetzt = fach.lies().inhalt;
+      // Waehrenddessen weitergetippt? Dann gehoert das zu diesem Eintrag.
+      if (jetzt && jetzt !== gesendet) fach.lege({ ...jetzt, editId: id });
+      else fach.lege(null);
       await laden();
       flash(editId != null ? "Eintrag aktualisiert." : `„${titel}" verschlüsselt abgelegt.`);
-    } catch (err) {
-      setFehler(err instanceof Error ? err.message : "Speichern fehlgeschlagen.");
-    } finally {
-      setBeschaeftigt(false);
-    }
+    });
   }
 
   function bearbeiten(e: Eintrag) {
-    setEditId(e.id);
     setFehler(null);
-    setForm({
-      vorlage: e.vorlage,
-      titel: e.titel,
-      wert: e.wert,
-      notiz: e.notiz,
-      kategorie: e.kategorie,
-      ablauf: e.ablauf ?? "",
-      vorwarn_tage: String(e.vorwarn_tage),
+    fach.lege({
+      editId: e.id,
+      form: {
+        vorlage: e.vorlage,
+        titel: e.titel,
+        wert: e.wert,
+        notiz: e.notiz,
+        kategorie: e.kategorie,
+        ablauf: e.ablauf ?? "",
+        vorwarn_tage: String(e.vorwarn_tage),
+      },
     });
     titelFeld.current?.focus();
     titelFeld.current?.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -415,31 +431,35 @@ function Inhalt({
       danger: true,
     });
     if (!ok) return;
-    await tr.remove(e.id);
-    if (editId === e.id) { setEditId(null); setForm(leeresFormular()); }
-    await laden();
-    flash("Eintrag gelöscht.");
+    await ausfuehren(async () => {
+      await tr.remove(e.id);
+      if (fach.lies().inhalt?.editId === e.id) fach.lege(null);
+      await laden();
+      flash("Eintrag gelöscht.");
+    });
+  }
+
+  /** Ein Fehler, der zu einer Zeile gehoert, steht auch dort. */
+  function zeileMelden(e: Eintrag, text: string) {
+    setZeilenFehler({ id: e.id, text });
+    setTimeout(() => setZeilenFehler((z) => (z?.id === e.id && z.text === text ? null : z)), 8000);
   }
 
   async function anhaengen(e: Eintrag, datei: File) {
     const key = holeSchluessel();
     if (!key) return;
-    const melde = (text: string) => {
-      setZeilenFehler({ id: e.id, text });
-      setTimeout(() => setZeilenFehler((z) => (z?.id === e.id ? null : z)), 8000);
-    };
-    if (datei.size > 60 * 1024 * 1024) return melde("Die Datei ist größer als 60 MB.");
-    setBeschaeftigt(true);
+    if (datei.size > 60 * 1024 * 1024) return zeileMelden(e, "Die Datei ist größer als 60 MB.");
     setZeilenFehler(null);
-    try {
-      await anhangHochladen(key, e.id, datei);
+    await ausfuehren(async () => {
+      try {
+        await anhangHochladen(key, e.id, datei);
+      } catch (err) {
+        if (err instanceof NichtAngemeldet) throw err;
+        return zeileMelden(e, fehlerSatz(err));
+      }
       await laden();
       flash(`„${datei.name}" verschlüsselt angehängt.`);
-    } catch (err) {
-      melde(err instanceof Error ? err.message : "Anhang fehlgeschlagen.");
-    } finally {
-      setBeschaeftigt(false);
-    }
+    });
   }
 
   async function anhangLoeschen(a: Anhang) {
@@ -450,9 +470,11 @@ function Inhalt({
       danger: true,
     });
     if (!ok) return;
-    await tr.removeDatei(a.id);
-    await laden();
-    flash("Anhang gelöscht.");
+    await ausfuehren(async () => {
+      await tr.removeDatei(a.id);
+      await laden();
+      flash("Anhang gelöscht.");
+    });
   }
 
   async function schluesselZeigen() {
@@ -558,14 +580,14 @@ function Inhalt({
           value={form.notiz}
           onChange={(ev) => upd({ notiz: ev.target.value })}
         />
-        <button className="btn" type="submit" disabled={beschaeftigt}>
+        <button className="btn" type="submit" disabled={speichert}>
           {editId != null ? "Speichern" : <><Icon name="plus" /> Ablegen</>}
         </button>
         {editId != null && (
           <button
             type="button"
             className="btn ghost"
-            onClick={() => { setEditId(null); setFehler(null); setForm(leeresFormular()); }}
+            onClick={() => { setFehler(null); fach.lege(null); }}
           >
             Abbrechen
           </button>
@@ -582,7 +604,8 @@ function Inhalt({
       {fehler && <div className="form-error" role="alert"><Icon name="warnung" /> {fehler}</div>}
 
       {/* Liste */}
-      {liste === null && <p className="empty">wird entschlüsselt…</p>}
+      {ladeFehler && <LadeFehler text="Die Einträge ließen sich nicht laden." onErneut={() => void laden()} />}
+      {liste === null && !ladeFehler && <p className="empty">wird entschlüsselt…</p>}
       {liste !== null && liste.length === 0 && (
         <p className="empty">
           <Icon name="tresor" /> Noch nichts abgelegt. Steuer-ID, Sozialversicherungsnummer oder
@@ -609,6 +632,7 @@ function Inhalt({
                 onLoeschen={loeschen}
                 onAnhang={anhaengen}
                 onAnhangWeg={anhangLoeschen}
+                onFehler={zeileMelden}
               />
             ))}
           </ul>
@@ -642,22 +666,31 @@ export function View() {
   const entsperrt = useEntsperrt();
   // undefined = noch nicht geladen, null = noch nicht eingerichtet
   const [meta, setMeta] = useState<TresorMeta | null | undefined>(undefined);
+  const [ladeFehler, setLadeFehler] = useState(false);
   const [notentsperrt, setNotentsperrt] = useState(false);
 
   const holen = useCallback(() => {
-    tr.meta().then((m) => setMeta(m.meta)).catch(() => setMeta(null));
+    setLadeFehler(false);
+    tr.meta().then((m) => setMeta(m.meta)).catch(() => setLadeFehler(true));
   }, []);
   useEffect(() => { holen(); }, [holen]);
 
+  // Nicht „einrichten" anbieten, nur weil der Server gerade nicht antwortet.
+  if (ladeFehler) return <LadeFehler text="Der Tresor ließ sich nicht laden." onErneut={holen} />;
   if (meta === undefined) return <p className="empty">lädt…</p>;
   if (meta === null) return <Einrichten onFertig={setMeta} />;
   if (!entsperrt)
     return (
       <Entsperren
-        meta={meta}
-        onNotentsperrt={() => setNotentsperrt(true)}
+        onEntsperrt={setNotentsperrt}
         onZurueckgesetzt={() => { setMeta(null); setNotentsperrt(false); }}
       />
     );
-  return <Inhalt meta={meta} onMeta={setMeta} notentsperrt={notentsperrt} />;
+  return (
+    <Inhalt
+      meta={meta}
+      onMeta={(m) => { setMeta(m); setNotentsperrt(false); }}
+      notentsperrt={notentsperrt}
+    />
+  );
 }

@@ -17,11 +17,14 @@ export function ModuleVerwaltung({
   module,
   versteckt,
   umschalten,
+  fehler,
   onClose,
 }: {
   module: DashboardModule[];
   versteckt: string[];
   umschalten: (id: string) => void;
+  /** Warum die letzte Aenderung nicht gespeichert ist. */
+  fehler: string | null;
   onClose: () => void;
 }) {
   const sichtbar = module.length - versteckt.length;
@@ -57,6 +60,7 @@ export function ModuleVerwaltung({
         })}
       </ul>
 
+      {fehler && <div className="form-error" role="alert"><Icon name="warnung" /> {fehler}</div>}
       <p className="mv-fuss">
         {sichtbar} von {module.length} Modulen sichtbar
         {sichtbar === 0 && " — die Übersicht ist damit leer."}

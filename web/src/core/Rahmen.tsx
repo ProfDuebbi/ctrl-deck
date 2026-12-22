@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Fehlergrenze } from "./Fehlergrenze";
 import { Icon, type IconName } from "./Icon";
 
 /**
@@ -64,8 +65,13 @@ export interface RahmenProps {
   children: ReactNode;
 }
 
+/** Der Live-Zaehler eines Punktes. Faellt er aus, bleibt der Punkt bedienbar. */
+export function RahmenZaehler(props: { punkt: RahmenPunkt; klasse: string }) {
+  return <Fehlergrenze form="still"><Zaehler {...props} /></Fehlergrenze>;
+}
+
 /** Rendert den Live-Zaehler eines Punktes (ruft den Hook unbedingt auf). */
-export function RahmenZaehler({ punkt, klasse }: { punkt: RahmenPunkt; klasse: string }) {
+function Zaehler({ punkt, klasse }: { punkt: RahmenPunkt; klasse: string }) {
   // Der Hook MUSS bei jedem Rendern laufen — deshalb eine eigene Komponente
   // je Punkt und kein `punkt.useZaehler?.()` mitten in einer Schleife.
   const gezaehlt = punkt.useZaehler?.() ?? punkt.zaehler ?? 0;

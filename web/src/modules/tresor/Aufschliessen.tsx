@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { useAktion } from "../../core/aktion";
 import { Icon } from "../../core/Icon";
-import { tr, tresorOeffnen, type TresorMeta } from "./api";
+import { LadeFehler } from "./LadeFehler";
+import { tr, tresorOeffnen } from "./api";
 import { entsperren } from "./vault";
 
 /**
@@ -19,42 +21,33 @@ import { entsperren } from "./vault";
  * zum Tresor, sonst leiht sich das dritte Modul es beim zweiten.
  */
 export function Aufschliessen({ hinweis }: { hinweis: string }) {
-  const [meta, setMeta] = useState<TresorMeta | null | undefined>(undefined);
+  const [zustand, setZustand] = useState<"laedt" | "fehler" | "fehlt" | "da">("laedt");
   const [pw, setPw] = useState("");
   const [fehler, setFehler] = useState<string | null>(null);
-  const [laeuft, setLaeuft] = useState(false);
+  const { laeuft, ausfuehren } = useAktion(setFehler);
 
-  useEffect(() => {
-    tr.meta().then((a) => setMeta(a.meta)).catch(() => setMeta(null));
+  const holen = useCallback(() => {
+    setZustand("laedt");
+    tr.meta().then((a) => setZustand(a.meta ? "da" : "fehlt")).catch(() => setZustand("fehler"));
   }, []);
+  useEffect(holen, [holen]);
 
   async function oeffnen(e: React.FormEvent) {
     e.preventDefault();
-    if (!meta) return;
-    setLaeuft(true);
     setFehler(null);
-    try {
-      entsperren(await tresorOeffnen(pw, meta));
-      setPw("");
-    } catch (err) {
-      setFehler(
-        err instanceof Error && err.message.startsWith("Verschlüsselung")
-          ? err.message
-          : "Das Passwort stimmt nicht."
-      );
-    } finally {
-      setLaeuft(false);
-    }
+    await ausfuehren(async () => entsperren(await tresorOeffnen(pw)));
   }
 
-  if (meta === undefined) return <p className="empty">lädt…</p>;
+  if (zustand === "laedt") return <p className="empty">lädt…</p>;
+  if (zustand === "fehler")
+    return <LadeFehler text="Der Tresor antwortet gerade nicht." onErneut={holen} />;
 
-  if (meta === null) {
+  if (zustand === "fehlt") {
     return (
       <div className="schloss-klein">
         <div className="schloss-klein-ico"><Icon name="schloss" /></div>
         <p className="schloss-klein-text">
-          Verschlüsselte Notizen brauchen den Tresor — und der ist noch nicht
+          Zum Verschlüsseln braucht es den Tresor — und der ist noch nicht
           eingerichtet. Das geht einmalig im Modul <strong>Tresor</strong>; danach
           gilt dasselbe Master-Passwort auch hier.
         </p>

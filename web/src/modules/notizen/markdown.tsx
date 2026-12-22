@@ -21,12 +21,17 @@ import type { ReactNode } from "react";
  * maskiert ist — spitze Klammern bleiben spitze Klammern.
  *
  * Bewusst NICHT unterstuetzt: Tabellen, Fussnoten, eingebettetes HTML,
- * Bilder, verschachtelte Listen. Wer das braucht, schreibt keine Notiz mehr,
- * sondern ein Dokument.
+ * Bilder, verschachtelte Listen (sie stehen flach da, ihr Einzug bleibt im
+ * Quelltext erhalten). Wer das braucht, schreibt keine Notiz mehr, sondern
+ * ein Dokument.
  *
- * Eine Abweichung vom Standard, mit Absicht: Ein einfacher Zeilenumbruch
- * bleibt ein Zeilenumbruch. In echtem Markdown wuerde er zu einem Leerzeichen
- * — bei einer Einkaufsliste ohne Aufzaehlungszeichen ist das nur aergerlich.
+ * Zwei Abweichungen vom Standard, mit Absicht:
+ * - Ein einfacher Zeilenumbruch bleibt ein Zeilenumbruch. In echtem Markdown
+ *   wuerde er zu einem Leerzeichen — bei einer Einkaufsliste ohne
+ *   Aufzaehlungszeichen ist das nur aergerlich.
+ * - Eine nummerierte Liste zeigt die Nummern, die dastehen. Echtes Markdown
+ *   zaehlt ab der ersten einfach weiter; aus „24. Dezember" und
+ *   „26. Dezember" wuerden so der 24. und der 25.
  */
 
 // --- Die Bausteine --------------------------------------------------------
@@ -42,21 +47,32 @@ export type Inline =
 export type Punkt = {
   /** null = gewoehnlicher Punkt, sonst Kaestchen an/aus. */
   haken: boolean | null;
+  /** Die Nummer aus dem Quelltext, oder null fuer „einfach weiterzaehlen". */
+  nummer: number | null;
+  /** Leerzeichen vor dem Punkt — nur aufbewahrt, nicht dargestellt. */
+  einzug: number;
   teile: Inline[];
 };
 
 export type Block =
-  | { t: "ueberschrift"; stufe: 1 | 2 | 3; teile: Inline[] }
+  | { t: "ueberschrift"; stufe: 1 | 2 | 3 | 4 | 5; teile: Inline[] }
   | { t: "absatz"; zeilen: Inline[][] }
   | { t: "liste"; nummeriert: boolean; punkte: Punkt[] }
   | { t: "zitat"; zeilen: Inline[][] }
-  | { t: "codeblock"; text: string }
+  | { t: "codeblock"; text: string; sprache: string }
   | { t: "trenner" };
 
 // --- Zeichen im Fliesstext -----------------------------------------------
 
+/*
+ * Unterstriche zeichnen nur aus, wenn sie an einer Wortgrenze stehen. Mitten
+ * im Wort sind sie Teil davon: `foto_2024_urlaub.jpg` ist ein Dateiname.
+ *
+ * In der Adresse eines Links ist ein Klammerpaar erlaubt, wie es in vielen
+ * Lexikon-Adressen vorkommt.
+ */
 const INLINE =
-  /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(\*[^*\n]+\*)|(_[^_\n]+_)|(~~[^~\n]+~~)|(\[[^\]\n]*\]\([^)\s]+\))|(https?:\/\/[^\s<>()]+)/g;
+  /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|((?<![\p{L}\p{N}_])__[^_\n]+__(?![\p{L}\p{N}_]))|(\*[^*\n]+\*)|((?<![\p{L}\p{N}_])_[^_\n]+_(?![\p{L}\p{N}_]))|(~~[^~\n]+~~)|(\[[^\]\n]*\]\((?:[^()\s]|\([^()\s]*\))+\))|(https?:\/\/[^\s<>()]+)/gu;
 
 /** Nur Adressen, die im Browser harmlos sind — `javascript:` gehoert nicht dazu. */
 export function sichereAdresse(url: string): string | null {
@@ -77,7 +93,11 @@ function zerlegeZeile(text: string): Inline[] {
     else if (s.startsWith("~~")) out.push({ t: "durch", teile: zerlegeZeile(s.slice(2, -2)) });
     else if (s.startsWith("[")) {
       const schnitt = s.indexOf("](");
-      out.push({ t: "link", text: s.slice(1, schnitt), ziel: s.slice(schnitt + 2, -1) });
+      const ziel = s.slice(schnitt + 2, -1);
+      // Was kein Link werden darf, bleibt stehen, wie es getippt wurde. Nur
+      // die Beschriftung zu zeigen hiesse, die Adresse still zu verschlucken.
+      if (sichereAdresse(ziel)) out.push({ t: "link", text: s.slice(1, schnitt), ziel });
+      else schub(s);
     } else if (s.startsWith("http")) out.push({ t: "link", text: s, ziel: s });
     else out.push({ t: "kursiv", teile: zerlegeZeile(s.slice(1, -1)) });
     letzte = i + s.length;
@@ -91,41 +111,70 @@ function zerlegeZeile(text: string): Inline[] {
 const UEBERSCHRIFT = /^(#{1,6})\s+(.*)$/;
 const TRENNER = /^(-{3,}|\*{3,}|_{3,})\s*$/;
 const PUNKT = /^(\s*)[-*+]\s+(.*)$/;
-const NUMMER = /^(\s*)\d+[.)]\s+(.*)$/;
+const NUMMER = /^(\s*)(\d{1,9})[.)]\s+(.*)$/;
 const KAESTCHEN = /^\[([ xX])\]\s+(.*)$/;
+/** Beginn eines Codeblocks: mindestens drei Gravis, dahinter hoechstens die Sprache. */
+const ZAUN = /^\s*(`{3,})([^`]*)$/;
 
 const istSonderzeile = (z: string) =>
   UEBERSCHRIFT.test(z) || TRENNER.test(z) || PUNKT.test(z) || NUMMER.test(z) ||
-  /^\s*>/.test(z) || z.trimStart().startsWith("```");
+  /^\s*>/.test(z) || ZAUN.test(z);
 
-export function zerlege(text: string): Block[] {
+/** Ein Block mit der Stelle im Quelltext, aus der er kam. */
+export interface Stueck {
+  block: Block;
+  /** Alles zwischen dem vorigen Block und diesem: Umbrueche und Leerzeilen. */
+  davor: string;
+  quelle: string;
+}
+
+export const zerlege = (text: string): Block[] => zerlegeMitQuelle(text).stuecke.map((s) => s.block);
+
+/**
+ * Zerlegen und dabei nichts vergessen: `davor` und `quelle` aller Stuecke und
+ * `danach` ergeben aneinandergehaengt wieder genau den Text. Damit kann der
+ * Editor jeden Block, den niemand angefasst hat, Zeichen fuer Zeichen so
+ * zurueckschreiben, wie er war.
+ */
+export function zerlegeMitQuelle(text: string): { stuecke: Stueck[]; danach: string } {
   const zeilen = text.replace(/\r\n?/g, "\n").split("\n");
-  const bloecke: Block[] = [];
+  const stuecke: Stueck[] = [];
   let i = 0;
+  let ende = 0; // erste Zeile hinter dem vorigen Block
 
   while (i < zeilen.length) {
+    if (!zeilen[i].trim()) { i++; continue; }
+    const anfang = i;
+    const block = naechster();
+    stuecke.push({
+      block,
+      davor: (stuecke.length > 0 ? "\n" : "") + zeilen.slice(ende, anfang).map((z) => `${z}\n`).join(""),
+      quelle: zeilen.slice(anfang, i).join("\n"),
+    });
+    ende = i;
+  }
+  return { stuecke, danach: stuecke.length > 0 ? zeilen.slice(ende).map((z) => `\n${z}`).join("") : "" };
+
+  /** Liest ab Zeile `i` einen Block und stellt `i` dahinter. */
+  function naechster(): Block {
     const zeile = zeilen[i];
 
-    if (!zeile.trim()) { i++; continue; }
-
-    // Codeblock
-    if (zeile.trimStart().startsWith("```")) {
+    const zaun = ZAUN.exec(zeile);
+    if (zaun) {
+      const schluss = new RegExp(`^\\s*\`{${zaun[1].length},}\\s*$`);
       const inhalt: string[] = [];
       i++;
-      while (i < zeilen.length && !zeilen[i].trimStart().startsWith("```")) inhalt.push(zeilen[i++]);
-      i++; // schliessende Zeile
-      bloecke.push({ t: "codeblock", text: inhalt.join("\n") });
-      continue;
+      while (i < zeilen.length && !schluss.test(zeilen[i])) inhalt.push(zeilen[i++]);
+      if (i < zeilen.length) i++; // schliessende Zeile
+      return { t: "codeblock", text: inhalt.join("\n"), sprache: zaun[2].trim() };
     }
 
-    if (TRENNER.test(zeile)) { bloecke.push({ t: "trenner" }); i++; continue; }
+    if (TRENNER.test(zeile)) { i++; return { t: "trenner" }; }
 
     const u = UEBERSCHRIFT.exec(zeile);
     if (u) {
-      const stufe = Math.min(u[1].length, 3) as 1 | 2 | 3;
-      bloecke.push({ t: "ueberschrift", stufe, teile: zerlegeZeile(u[2]) });
       i++;
-      continue;
+      return { t: "ueberschrift", stufe: Math.min(u[1].length, 5) as 1 | 2 | 3 | 4 | 5, teile: zerlegeZeile(u[2]) };
     }
 
     // Zitat: alle zusammenhaengenden Zeilen
@@ -133,8 +182,7 @@ export function zerlege(text: string): Block[] {
       const zitat: Inline[][] = [];
       while (i < zeilen.length && /^\s*>/.test(zeilen[i]))
         zitat.push(zerlegeZeile(zeilen[i++].replace(/^\s*>\s?/, "")));
-      bloecke.push({ t: "zitat", zeilen: zitat });
-      continue;
+      return { t: "zitat", zeilen: zitat };
     }
 
     // Aufzaehlung
@@ -143,26 +191,30 @@ export function zerlege(text: string): Block[] {
       const muster = nummeriert ? NUMMER : PUNKT;
       const punkte: Punkt[] = [];
       while (i < zeilen.length && muster.test(zeilen[i])) {
-        const inhalt = muster.exec(zeilen[i])![2];
+        const treffer = muster.exec(zeilen[i])!;
+        const inhalt = treffer[treffer.length - 1];
         const k = KAESTCHEN.exec(inhalt);
-        punkte.push(
-          k ? { haken: k[1].toLowerCase() === "x", teile: zerlegeZeile(k[2]) }
-            : { haken: null, teile: zerlegeZeile(inhalt) }
-        );
+        punkte.push({
+          haken: k ? k[1].toLowerCase() === "x" : null,
+          nummer: nummeriert ? Number(treffer[2]) : null,
+          einzug: treffer[1].replace(/\t/g, "    ").length,
+          teile: zerlegeZeile(k ? k[2] : inhalt),
+        });
         i++;
       }
-      bloecke.push({ t: "liste", nummeriert, punkte });
-      continue;
+      // 1, 2, 3 und das bequeme 1, 1, 1 sind gewoehnliche Aufzaehlungen und
+      // zaehlen von selbst. Jede andere Folge ist so gemeint, wie sie dasteht.
+      if (punkte.every((p, n) => p.nummer === n + 1) || punkte.every((p) => p.nummer === 1))
+        for (const p of punkte) p.nummer = null;
+      return { t: "liste", nummeriert, punkte };
     }
 
     // Absatz: alles bis zur naechsten Leerzeile oder zum naechsten Sonderfall
     const absatz: Inline[][] = [];
     while (i < zeilen.length && zeilen[i].trim() && !istSonderzeile(zeilen[i]))
       absatz.push(zerlegeZeile(zeilen[i++]));
-    bloecke.push({ t: "absatz", zeilen: absatz });
+    return { t: "absatz", zeilen: absatz };
   }
-
-  return bloecke;
 }
 
 // --- Setzen als React (die Ansicht) --------------------------------------
@@ -213,9 +265,9 @@ export function Markdown({ text }: { text: string }): ReactNode {
       case "liste": {
         const punkte = b.punkte.map((p, n) =>
           p.haken === null ? (
-            <li key={n}>{reactInline(p.teile, `${key}-${n}`)}</li>
+            <li key={n} value={p.nummer ?? undefined}>{reactInline(p.teile, `${key}-${n}`)}</li>
           ) : (
-            <li key={n} className={`nz-haken ${p.haken ? "an" : ""}`}>
+            <li key={n} value={p.nummer ?? undefined} className={`nz-haken ${p.haken ? "an" : ""}`}>
               {/* Nur Anzeige: Angehakt wird im Editor, nicht beim Lesen —
                   sonst gaebe es zwei Wahrheiten fuer denselben Satz. */}
               <input type="checkbox" checked={p.haken} readOnly tabIndex={-1} aria-hidden="true" />
@@ -239,7 +291,7 @@ export function Markdown({ text }: { text: string }): ReactNode {
  * sein — sonst waere ein `<script>` in einer Notiz genau das, wonach es
  * aussieht.
  */
-function maskiere(s: string): string {
+export function maskiere(s: string): string {
   return s
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -275,18 +327,24 @@ export function alsHtml(text: string): string {
   const bloecke = zerlege(text).map((b) => {
     switch (b.t) {
       case "trenner": return "<hr>";
-      case "codeblock": return `<pre>${maskiere(b.text) || "<br>"}</pre>`;
+      // Der HTML-Leser verschluckt einen Umbruch direkt hinter `<pre>`; der
+      // zweite rettet eine Leerzeile am Anfang des Codes.
+      case "codeblock":
+        return `<pre${b.sprache ? ` data-sprache="${maskiere(b.sprache)}"` : ""}>` +
+          `${b.text.startsWith("\n") ? "\n" : ""}${maskiere(b.text) || "<br>"}</pre>`;
       case "ueberschrift": return `<h${b.stufe + 1}>${htmlInline(b.teile)}</h${b.stufe + 1}>`;
       case "zitat":
         return `<blockquote>${b.zeilen.map((z) => `<p>${htmlInline(z)}</p>`).join("")}</blockquote>`;
       case "liste": {
         const tag = b.nummeriert ? "ol" : "ul";
-        const punkte = b.punkte.map((p) =>
-          p.haken === null
-            ? `<li>${htmlInline(p.teile)}</li>`
-            : `<li class="nz-haken${p.haken ? " an" : ""}" data-haken="${p.haken ? 1 : 0}">` +
-              `${htmlHaken(p.haken)}<span>${htmlInline(p.teile)}</span></li>`
-        ).join("");
+        const punkte = b.punkte.map((p) => {
+          const merkmale =
+            (p.nummer === null ? "" : ` value="${p.nummer}"`) + (p.einzug ? ` data-einzug="${p.einzug}"` : "");
+          return p.haken === null
+            ? `<li${merkmale}>${htmlInline(p.teile)}</li>`
+            : `<li class="nz-haken${p.haken ? " an" : ""}" data-haken="${p.haken ? 1 : 0}"${merkmale}>` +
+              `${htmlHaken(p.haken)}<span>${htmlInline(p.teile)}</span></li>`;
+        }).join("");
         return `<${tag}>${punkte}</${tag}>`;
       }
       case "absatz": return `<p>${b.zeilen.map(htmlInline).join("<br>")}</p>`;

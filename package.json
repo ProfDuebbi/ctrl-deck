@@ -15,6 +15,7 @@
     "install:all": "npm --prefix server install && npm --prefix web install",
     "dev": "concurrently -n server,web -c magenta,cyan \"npm --prefix server run dev\" \"npm --prefix web run dev\"",
     "build": "npm --prefix web run build",
+    "test": "npm --prefix server test",
     "start": "npm run dev",
     "passwort-neu": "npm --prefix server run passwort-neu"
   },

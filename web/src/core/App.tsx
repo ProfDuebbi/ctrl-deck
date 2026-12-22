@@ -1,10 +1,14 @@
 import { useEffect, useState } from "react";
-import { api, type Me } from "./api";
+import { api, NichtAngemeldet, type Me } from "./api";
+import { useNeuAufbau, VerbindungsStreifen } from "./Ausfall";
 import { dashboardModules, plannedModules } from "./modules";
 import { useModuleOrder } from "./moduleOrder";
 import { ModuleGrid } from "./ModuleGrid";
 import { HeroWeather } from "./OverviewWeather";
-import { wetter, type Weather } from "../modules/wetter/api";
+import { useVerbindung } from "./verbindung";
+import { useWetter } from "./wetterStand";
+import { useMeldung } from "./ui";
+import { Fehlergrenze } from "./Fehlergrenze";
 import { BackupsModal } from "./BackupsModal";
 import { ModuleVerwaltung } from "./ModuleVerwaltung";
 import { Suche } from "./Suche";
@@ -43,7 +47,7 @@ export function App() {
   // Leer statt eines Namens: der echte kommt aus der Ersteinrichtung. Frueher
   // stand hier ein fester Vorname — das gehoert nicht in ausgelieferten Code.
   const [me, setMe] = useState<Me>({ name: "", appName: "CTRL·DECK", avatar: null });
-  const [online, setOnline] = useState<boolean | null>(null);
+  const { zustand, rueckkehr } = useVerbindung();
   const [activeId, setActiveId] = useState<string | null>(null);
   // Das Profil ist kein Modul (es hat auf der Kachelwand nichts verloren),
   // aber es fuellt den Hauptbereich wie eines. Deshalb ein eigener Zustand
@@ -59,7 +63,8 @@ export function App() {
   const [showBackups, setShowBackups] = useState(false);
   const [showModule, setShowModule] = useState(false);
   const [showSuche, setShowSuche] = useState(false);
-  const [weather, setWeather] = useState<Weather | null>(null);
+  const weather = useWetter();
+  const [meldung, melde] = useMeldung(6000);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("cd_sidebar_collapsed") === "1");
   /**
    * Zwei Ansichten fuer dieselbe Uebersicht: die Kachelwand („wie steht es
@@ -78,8 +83,10 @@ export function App() {
   );
   // Eine Quelle fuer beide Listen: Kachelwand und Seitenleiste zeigen
   // zwangslaeufig dieselbe Reihenfolge.
-  const { module, alleSortiert, versteckt, umschalten, speichern, zuruecksetzen, angepasst } =
-    useModuleOrder(dashboardModules);
+  const {
+    module, alleSortiert, versteckt, umschalten, speichern, zuruecksetzen, angepasst,
+    fehler: ordnungsFehler, fehlerGelesen,
+  } = useModuleOrder(dashboardModules);
   // Aussehen des Kopfbereichs. Liegt in einem geteilten Speicher, damit das
   // Profil beim Verstellen sofort hier ankommt — ohne Zustand durchzureichen.
   const kopf = useKopf();
@@ -135,22 +142,21 @@ export function App() {
    * Schulden, ein entsperrter Tresor — im Speicher des Browsers stehen.
    */
   async function abmelden() {
-    try { await api("/auth/abmelden", { method: "POST" }); } catch { /* egal */ }
+    try {
+      await api("/auth/abmelden", { method: "POST" });
+    } catch (e) {
+      // Ohne Antwort gilt die Sitzung weiter. Wer jetzt weggeht, muss das wissen.
+      if (!(e instanceof NichtAngemeldet)) {
+        melde("Abmelden hat nicht geklappt, du bist noch angemeldet. Bitte versuch es gleich noch einmal.");
+        return;
+      }
+    }
     window.location.reload();
   }
 
   useEffect(() => {
-    wetter.current().then(setWeather).catch(() => setWeather(null));
-  }, []);
-
-  useEffect(() => {
-    api<Me>("/me")
-      .then((data) => {
-        setMe(data);
-        setOnline(true);
-      })
-      .catch(() => setOnline(false));
-  }, []);
+    api<Me>("/me").then(setMe).catch(() => { /* der Streifen meldet den Ausfall */ });
+  }, [rueckkehr]);
 
   // Steht in jedem Kopfbereich direkt neben der Ueberschrift — auf der
   // Uebersicht also neben „Gute Nacht, <Name>", wo der Name ohnehin schon
@@ -196,7 +202,16 @@ export function App() {
   // Wochentage und Monatsnamen wohnen jetzt in Uhr.tsx — sie standen hier
   // und dort, und beim naechsten Mal weicht eine der beiden Listen ab.
   const dateLine = datumsZeile(now);
-  const active = module.find((m) => m.id === activeId) ?? null;
+  // Aus ALLEN Modulen, nicht nur den sichtbaren: Ausblenden nimmt ein Modul aus
+  // Kachelwand und Menue, aber ein Suchtreffer darf trotzdem hineinfuehren.
+  const active = alleSortiert.find((m) => m.id === activeId) ?? null;
+
+  // Woran der Neuaufbau nach einem Ausfall haengt: die Seite, die gerade steht.
+  const seite = showChangelog ? "changelog"
+    : showEinstellungen ? "einstellungen"
+    : showProfil ? "profil"
+    : active ? `modul:${active.id}` : "uebersicht";
+  const { runde, angebot, neuAufbauen, ablehnen } = useNeuAufbau(seite, seite === "uebersicht" || seite === "changelog");
 
   /**
    * Die Haut bestimmt nur den RAHMEN — Marke, Navigation, Werkzeuge. Alles
@@ -287,8 +302,8 @@ export function App() {
     <>
       {showSuche && (
         <Suche
-          module={module}
-          onOeffnen={gehZu}
+          module={alleSortiert}
+          onOeffnen={(id) => { setShowBackups(false); setShowModule(false); gehZu(id); }}
           onClose={() => setShowSuche(false)}
         />
       )}
@@ -298,8 +313,17 @@ export function App() {
           module={alleSortiert}
           versteckt={versteckt}
           umschalten={umschalten}
-          onClose={() => setShowModule(false)}
+          fehler={ordnungsFehler}
+          onClose={() => { fehlerGelesen(); setShowModule(false); }}
         />
+      )}
+      {(meldung ?? ordnungsFehler) && (
+        <div className="toast warn" role="alert">
+          {meldung ?? ordnungsFehler}
+          {!meldung && (
+            <button className="modal-close" onClick={fehlerGelesen} aria-label="Meldung schließen"><Icon name="schliessen" /></button>
+          )}
+        </div>
       )}
     </>
   );
@@ -312,12 +336,13 @@ export function App() {
       geplant={geplantPunkte}
       suche={suchePunkt}
       werkzeuge={werkzeuge}
-      online={online}
+      online={zustand === "unbekannt" ? null : zustand === "da"}
       eingeklappt={collapsed}
       onEingeklappt={setCollapsed}
       profil={profilKnopf}
       ueberlagerung={dialoge}
     >
+        <VerbindungsStreifen angebot={angebot} onNeu={neuAufbauen} onAblehnen={ablehnen} />
         {showChangelog ? (
           <>
             <header className="hero module-hero">
@@ -335,7 +360,9 @@ export function App() {
               </div>
               <Uhr jetzt={now} />
             </header>
-            <Changelog onGelesen={() => setGelesen(true)} />
+            <Fehlergrenze key={`${seite}:${runde}`} name="Was ist neu">
+              <Changelog onGelesen={() => setGelesen(true)} />
+            </Fehlergrenze>
           </>
         ) : showEinstellungen ? (
           <>
@@ -359,14 +386,16 @@ export function App() {
               </div>
               <Uhr jetzt={now} />
             </header>
-            <Einstellungen
-              name={me.name}
-              onModule={() => setShowModule(true)}
-              onBackups={() => setShowBackups(true)}
-              angepasst={angepasst}
-              onReihenfolgeZuruecksetzen={zuruecksetzen}
-              versteckt={versteckt.length}
-            />
+            <Fehlergrenze key={`${seite}:${runde}`} name="Einstellungen">
+              <Einstellungen
+                name={me.name}
+                onModule={() => setShowModule(true)}
+                onBackups={() => setShowBackups(true)}
+                angepasst={angepasst}
+                onReihenfolgeZuruecksetzen={zuruecksetzen}
+                versteckt={versteckt.length}
+              />
+            </Fehlergrenze>
           </>
         ) : showProfil ? (
           <>
@@ -385,14 +414,16 @@ export function App() {
               </div>
               <Uhr jetzt={now} />
             </header>
-            <Profil
-              me={me}
-              setMe={setMe}
-              onEinstellungen={() => mitUebergang(() => { setShowProfil(false); setShowEinstellungen(true); })}
-              onModul={gehZu}
-              moduleGesamt={alleSortiert.length}
-              versteckt={versteckt.length}
-            />
+            <Fehlergrenze key={`${seite}:${runde}`} name="Profil">
+              <Profil
+                me={me}
+                setMe={setMe}
+                onEinstellungen={() => mitUebergang(() => { setShowProfil(false); setShowEinstellungen(true); })}
+                onModul={gehZu}
+                moduleGesamt={alleSortiert.length}
+                versteckt={versteckt.length}
+              />
+            </Fehlergrenze>
           </>
         ) : active && active.View ? (
           <>
@@ -420,7 +451,9 @@ export function App() {
               </div>
               <Uhr jetzt={now} />
             </header>
-            <active.View />
+            <Fehlergrenze key={`${seite}:${runde}`} name={active.title}>
+              <active.View />
+            </Fehlergrenze>
           </>
         ) : (
           <>
@@ -487,7 +520,9 @@ export function App() {
             </header>
 
             {ansicht === "diagramme" ? (
-              <DiagrammAnsicht onModul={gehZu} wechsel={ansichtWechsel} />
+              <Fehlergrenze key={runde} name="Verläufe">
+                <DiagrammAnsicht onModul={gehZu} wechsel={ansichtWechsel} />
+              </Fehlergrenze>
             ) : (
             <section aria-labelledby="titel-module">
               <div className="section-head">
@@ -512,7 +547,8 @@ export function App() {
               <ModuleGrid
                 module={module}
                 geplant={plannedModules}
-                onOeffnen={setActiveId}
+                runde={runde}
+                onOeffnen={gehZu}
                 onReihenfolge={speichern}
               />
             </section>
